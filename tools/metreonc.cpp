@@ -2,6 +2,7 @@
 #include "metreon/GraphIR/Lowering.h"
 #include "metreon/GraphIR/Passes.h"
 #include "metreon/Parser/Parser.h"
+#include "metreon/Verification/CertifiedWitness.h"
 #ifdef METREON_ENABLE_MLIR
 #include "metreon/MLIR/Import.h"
 #include "metreon/MLIR/HostLowering.h"
@@ -70,13 +71,16 @@ std::string printMLIR(mlir::ModuleOp module) {
 std::optional<std::vector<Artifact>> emitDevice(
     const metreon::graphir::Module &graph, mlir::MLIRContext &context,
     const std::string &format, const std::string &architecture, bool amd) {
-  auto imported = metreon::importDeviceExecution(graph, context);
+  auto imported = !graph.pipelineGraphs().empty()
+                      ? metreon::importGPUPipelineExecution(graph, context)
+                      : metreon::importDeviceExecution(graph, context);
   if (mlir::failed(imported)) return std::nullopt;
   std::vector<Artifact> artifacts{{"graphir", ".graphir", graph.print()},
                                  {"mlir", ".mlir", printMLIR(**imported)}};
   if (format == "mlir") return artifacts;
   auto manifest = format == "ptx" ? metreon::deviceLaunchManifest(**imported) : llvm::json::Object{};
   if (mlir::failed(metreon::lowerMetreonDeviceToGPU(**imported))) return std::nullopt;
+  metreon::verification::requireRocqGPUCertification(graph);
   artifacts.push_back({"gpu", ".mlir", printMLIR(**imported)});
   if (format == "gpu") return artifacts;
   if (amd) {
@@ -231,6 +235,9 @@ int main(int argc, char **argv) {
                         : emitFormat == "gpu" ? metreon::lowerGPUControlFlow(graph, context)
                                              : metreon::importGraphIR(graph, context);
         if (mlir::failed(imported)) return 1;
+        if (emitFormat == "gpu") {
+          metreon::verification::requireRocqGPUCertification(graph);
+        }
         outputText = printMLIR(**imported);
       }
     }

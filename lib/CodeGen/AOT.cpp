@@ -2,8 +2,10 @@
 #include "metreon/CodeGen/Toolchain.h"
 #include "metreon/MLIR/DeviceExecution.h"
 #include "metreon/MLIR/HostExecution.h"
+#include "metreon/Verification/CertifiedWitness.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Export.h"
@@ -242,6 +244,18 @@ public:
           for (unsigned axis = 0; axis < 2; ++axis)
             require(builder.CreateAnd(builder.CreateICmpUGT(function->getArg(axis), integer(0)),
                 builder.CreateICmpULE(function->getArg(axis), integer(UINT32_MAX))), "invalid GPU launch dimensions");
+          if (abi.minThreadsPerBlock > 1 || abi.requireWarpMultiple) {
+            auto *threads = function->getArg(1);
+            llvm::Value *validBounds = builder.CreateAnd(
+                builder.CreateICmpUGE(threads, integer(abi.minThreadsPerBlock)),
+                builder.CreateICmpULE(threads, integer(abi.maxThreadsPerBlock)));
+            if (abi.requireWarpMultiple) {
+              validBounds = builder.CreateAnd(
+                  validBounds,
+                  builder.CreateICmpEQ(builder.CreateURem(threads, integer(32)), integer(0)));
+            }
+            require(validBounds, "GPU pipeline launch block size violates warp-specialization schedule");
+          }
           if (backend == GPUBackend::AMDGPU)
             require(builder.CreateICmpULT(builder.CreateMul(function->getArg(0), function->getArg(1)), integer(uint64_t{1} << 32)),
                 "HIP grid dimension exceeds the supported work-item range");
@@ -294,11 +308,15 @@ void emitExecutable(const graphir::Module &source, const AOTOptions &options) {
     throw std::runtime_error("executable requires a host procedure main() -> i32 with no runtime parameters");
   WorkDirectory work(destination.parent_path());
   std::string deviceImage;
+  llvm::json::Object manifest;
   if (!source.kernelGraphs().empty() || !source.pipelineGraphs().empty()) {
     auto device = !source.pipelineGraphs().empty()
                       ? importGPUPipelineExecution(source, context)
                       : importDeviceExecution(source, context);
-    if (mlir::failed(device) || mlir::failed(lowerMetreonDeviceToGPU(**device))) throw std::runtime_error("device executable lowering failed");
+    if (mlir::failed(device)) throw std::runtime_error("device executable verification/import failed");
+    manifest = deviceLaunchManifest(**device);
+    if (mlir::failed(lowerMetreonDeviceToGPU(**device))) throw std::runtime_error("device executable lowering failed");
+    verification::requireRocqGPUCertification(source);
     if (options.backend == GPUBackend::AMDGPU) {
       auto rocdl = lowerDeviceToROCDL(**device);
       if (mlir::failed(rocdl)) throw std::runtime_error("ROCDL lowering failed");
@@ -317,6 +335,42 @@ void emitExecutable(const graphir::Module &source, const AOTOptions &options) {
   }
   auto abi = lowerHostExecution(**host);
   if (mlir::failed(abi)) throw std::runtime_error("host LLVM lowering failed");
+  if (const auto *manifestKernels = manifest.getArray("kernels")) {
+    for (auto &item : *abi) {
+      if (item.kind != "gpu::launch") continue;
+      const llvm::json::Object *matched = nullptr;
+      for (const auto &entry : *manifestKernels) {
+        if (const auto *obj = entry.getAsObject();
+            obj && obj->getString("name") == item.kernel) {
+          matched = obj;
+          break;
+        }
+      }
+      if (!matched) {
+        throw std::runtime_error("host launch references device symbol missing from launch manifest: " + item.kernel);
+      }
+      if (const auto minT = matched->getInteger("min_threads_per_block"))
+        item.minThreadsPerBlock = static_cast<std::uint64_t>(*minT);
+      if (const auto maxT = matched->getInteger("max_threads_per_block"))
+        item.maxThreadsPerBlock = static_cast<std::uint64_t>(*maxT);
+      if (const auto wMult = matched->getBoolean("warp_multiple"))
+        item.requireWarpMultiple = *wMult;
+      const auto *params = matched->getArray("parameters");
+      if (!params) throw std::runtime_error("invalid launch manifest parameter table for " + item.kernel);
+      std::size_t expectedExpandedArgs = 2; // grid blocks + block threads
+      for (const auto &pVal : *params) {
+        const auto *pObj = pVal.getAsObject();
+        const auto pKind = pObj ? pObj->getString("kind") : std::nullopt;
+        if (!pKind) throw std::runtime_error("malformed launch manifest parameter kind");
+        expectedExpandedArgs += (*pKind == "span_f32") ? 5u : 1u;
+      }
+      auto hostLaunchFn = mlir::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
+          mlir::SymbolTable::lookupSymbolIn(**host, item.symbol));
+      if (!hostLaunchFn || hostLaunchFn.getNumArguments() != expectedExpandedArgs) {
+        throw std::runtime_error("host-to-device launch ABI mismatch against device launch manifest for " + item.kernel);
+      }
+    }
+  }
   const bool needsGPU = llvm::any_of(*abi, [](const auto &item) { return item.kind.starts_with("gpu::"); });
   const char *gpuLibrary = options.backend == GPUBackend::AMDGPU ? toolchain::hipLibrary : toolchain::cudaDriver;
   if (needsGPU && (std::string(gpuLibrary).empty() || !fs::is_regular_file(gpuLibrary)))

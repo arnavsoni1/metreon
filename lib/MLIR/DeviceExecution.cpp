@@ -1696,6 +1696,16 @@ importGPUPipelineExecution(const graphir::Module &source, MLIRContext &context) 
   }
   auto imported = importGraphIR(source, context);
   if (failed(imported)) return failure();
+  // Strip host-side `ProcedureOp` declarations (such as `main`) when importing
+  // the device pipeline slice from a combined host+device AoT module.
+  SmallVector<ProcedureOp> hostProcs;
+  for (ProcedureOp proc : (**imported).getOps<ProcedureOp>()) {
+    if (auto dom = proc->getAttrOfType<StringAttr>("execution_domain");
+        dom && dom.getValue() == "Host") {
+      hostProcs.push_back(proc);
+    }
+  }
+  for (ProcedureOp proc : hostProcs) proc.erase();
   if (failed(verifyDeviceContexts(**imported))) return failure();
   return imported;
 }
@@ -1704,27 +1714,93 @@ LogicalResult verifyDeviceContexts(ModuleOp module) {
   if (failed(verify(module))) return failure();
 
   // Verify any GPU pipelines (`GPU-4` bounded-queue, co-residency, and memory
-  // scope checks + stage nominal GPU context checks).
+  // scope checks + stage nominal GPU context, capability grants, scope
+  // hierarchy, and `Gpu::Loop` evidence checks).
   bool hasPipelines = false;
   bool pipelineCtxValid = true;
   for (PipelineOp pipeOp : module.getOps<PipelineOp>()) {
     hasPipelines = true;
     if (pipeOp.getBody().empty()) continue;
     for (StageOp stageOp : pipeOp.getBody().front().getOps<StageOp>()) {
+      ContextOp stCtx;
+      std::optional<verification::GPUExecutionScope> stScope;
+      std::string stNom;
       if (auto ctxRef = stageOp.getContextAttr()) {
-        ContextOp stCtx = resolveContext(stageOp, ctxRef);
+        stCtx = resolveContext(stageOp, ctxRef);
         if (!stCtx) {
           stageOp.emitOpError("stage references unknown nominal execution context");
           pipelineCtxValid = false;
           continue;
         }
-        const std::string nom = dictStr(stCtx.getNominalType(), "name");
-        if (!StringRef(nom).starts_with("Gpu::") || nom == "Gpu::Loop" ||
-            !verification::classifyContextExecutionScope(nom)) {
+        stNom = dictStr(stCtx.getNominalType(), "name");
+        stScope = verification::classifyContextExecutionScope(stNom);
+        if (!StringRef(stNom).starts_with("Gpu::") || stNom == "Gpu::Loop" ||
+            !stScope) {
           stageOp.emitOpError("GPU pipeline stage requires a Gpu execution context");
           pipelineCtxValid = false;
+          continue;
         }
       }
+
+      std::function<void(ArrayAttr)> verifyStageDeferredOps = [&](ArrayAttr arr) {
+        if (!arr) return;
+        for (Attribute elem : arr) {
+          auto d = dyn_cast<DictionaryAttr>(elem);
+          if (!d) continue;
+          const std::string kind = dictStr(d, "kind");
+          DictionaryAttr props = d.getAs<DictionaryAttr>("properties");
+          if (kind == "call" && dictStr(props, "callee_kind") == "gpu_builtin") {
+            const std::string bName = dictStr(d, "name");
+            if (!stCtx || !stScope) {
+              stageOp.emitOpError(
+                  "GPU pipeline stage using device intrinsics requires a Gpu execution context");
+              pipelineCtxValid = false;
+            } else {
+              if (auto opCtxRef = d.getAs<SymbolRefAttr>("context")) {
+                if (resolveContext(stageOp, opCtxRef) != stCtx) {
+                  stageOp.emitOpError(
+                      "stage device intrinsic changes nominal execution context");
+                  pipelineCtxValid = false;
+                }
+              }
+              StringRef req = bName == "gpu::load"           ? "gpu_load"
+                              : bName == "gpu::store"        ? "gpu_store"
+                              : bName == "gpu::barrier"      ? "gpu_barrier"
+                              : bName == "gpu::warp_barrier" ? "gpu_warp_barrier"
+                                                             : "";
+              if (!req.empty() && !grants(stCtx, req)) {
+                stageOp.emitOpError("stage execution context lacks required grant: ")
+                    << req;
+                pipelineCtxValid = false;
+              }
+              if (!verification::isIntrinsicAllowedInScope(*stScope, bName)) {
+                stageOp.emitOpError("device intrinsic `")
+                    << bName << "` is forbidden in `" << stNom
+                    << "` execution scope";
+                pipelineCtxValid = false;
+              }
+            }
+          } else if (kind == "for" || kind == "while" || kind == "until" ||
+                     kind == "loop") {
+            auto loopRef = d.getAs<SymbolRefAttr>("loop_context");
+            ContextOp loopCtx = loopRef ? resolveContext(stageOp, loopRef)
+                                        : ContextOp{};
+            if (!loopCtx ||
+                dictStr(loopCtx.getNominalType(), "name") != "Gpu::Loop" ||
+                !loopCtx.getGrants().empty() ||
+                !loopCtx.getGenericParameters().empty()) {
+              stageOp.emitOpError(
+                  "GPU pipeline stage loop requires grant-free Gpu::Loop evidence");
+              pipelineCtxValid = false;
+            }
+          }
+          for (StringRef k : {"initialization", "condition", "body",
+                              "alternative", "step", "offer_branches"}) {
+            if (auto sub = d.getAs<ArrayAttr>(k)) verifyStageDeferredOps(sub);
+          }
+        }
+      };
+      verifyStageDeferredOps(stageOp.getDeferredBody());
     }
   }
   if (!pipelineCtxValid) return failure();
@@ -1915,6 +1991,10 @@ LogicalResult lowerMetreonDeviceToGPU(ModuleOp module) {
   if (hasUnloweredResource) return failure();
 
   auto *context = module.getContext();
+  context->getOrLoadDialect<arith::ArithDialect>();
+  context->getOrLoadDialect<cf::ControlFlowDialect>();
+  context->getOrLoadDialect<func::FuncDialect>();
+  context->getOrLoadDialect<memref::MemRefDialect>();
   context->getOrLoadDialect<gpu::GPUDialect>();
   context->getOrLoadDialect<scf::SCFDialect>();
   context->getOrLoadDialect<affine::AffineDialect>();
@@ -2060,8 +2140,37 @@ llvm::json::Object deviceLaunchManifest(ModuleOp semantic) {
       parameters.push_back(
           llvm::json::Object{{"name", dictStr(rDict, "name")}, {"kind", kind}});
     }
+    std::size_t maxWarp = 0;
+    std::size_t scheduledBlocks = 1;
+    if (!pipeOp.getBody().empty()) {
+      for (ScheduleOp schedOp : pipeOp.getBody().front().getOps<ScheduleOp>()) {
+        for (Attribute sRecAttr : schedOp.getRecords()) {
+          auto sRec = dyn_cast<DictionaryAttr>(sRecAttr);
+          if (!sRec) continue;
+          const std::string rKind = dictStr(sRec, "kind");
+          auto sProps = sRec.getAs<DictionaryAttr>("properties");
+          if (rKind == "fused_kernel") {
+            scheduledBlocks =
+                parseSmallUnsigned(dictStr(sProps, "blocks")).value_or(1);
+          } else if (rKind == "placement" &&
+                     dictStr(sProps, "unit") == "warp") {
+            const std::size_t w0 =
+                parseSmallUnsigned(dictStr(sProps, "index")).value_or(0);
+            const std::string endS = dictStr(sProps, "end");
+            const std::size_t w1 =
+                endS.empty() ? w0 : parseSmallUnsigned(endS).value_or(w0);
+            maxWarp = std::max(maxWarp, std::max(w0, w1));
+          }
+        }
+      }
+    }
     kernels.push_back(llvm::json::Object{
         {"name", pipeOp.getSymName().str()},
+        {"kind", "pipeline"},
+        {"min_threads_per_block", static_cast<int64_t>((maxWarp + 1) * 32)},
+        {"max_threads_per_block", int64_t{1024}},
+        {"warp_multiple", true},
+        {"scheduled_blocks", static_cast<int64_t>(scheduledBlocks)},
         {"parameters", std::move(parameters)}});
   }
 

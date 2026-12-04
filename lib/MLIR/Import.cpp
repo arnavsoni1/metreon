@@ -614,24 +614,39 @@ class Importer {
         case graphir::CallableOperationKind::Call: {
           opKind = "call";
           const auto calleeKind = required(op.attributes, "callee_kind");
-          if (calleeKind != "procedure" && calleeKind != "stage" && calleeKind != "transition") fail("unsupported call kind");
-          attrs.push_back(named("callee", reference(op.name)));
-          if (calleeKind == "transition" && !transitions.contains(op.name)) fail("transition call has wrong callee kind");
-          if (calleeKind != "transition" && !callables.contains(op.name)) fail("call has wrong callee kind");
-          if (calleeKind != "transition" && callableKinds.at(op.name) != calleeKind)
-            fail("call kind disagrees with declaration");
-          const auto &declAttrs = calleeKind == "transition" ? transitions.at(op.name)->attributes
-              : callables.at(op.name)->attributes();
-          if (effects(required(op.attributes, "effects")) != effects(required(declAttrs, "effects")))
-            fail("call effects disagree with declaration");
-          const auto declaredEffects = Syntax::effects(required(graph.attributes(), "effects"));
-          for (const auto &effect : Syntax::effects(required(op.attributes, "effects")))
-            if (std::none_of(declaredEffects.begin(), declaredEffects.end(), [&](const auto &declared) {
-                  return declared.str() == effect.str();
-                })) fail("call effect is not declared by enclosing callable");
-          if (calleeKind != "transition" && callables.at(op.name)->context()) {
-            auto target = callables.at(op.name)->context();
-            if (!effective || !target->hasSameIdentity(*effective)) fail("call requires a different nominal execution context");
+          if (calleeKind != "procedure" && calleeKind != "stage" &&
+              calleeKind != "transition" && calleeKind != "gpu_builtin" &&
+              calleeKind != "host_builtin")
+            fail("unsupported call kind");
+          if (calleeKind != "gpu_builtin" && calleeKind != "host_builtin") {
+            attrs.push_back(named("callee", reference(op.name)));
+            if (calleeKind == "transition" && !transitions.contains(op.name))
+              fail("transition call has wrong callee kind");
+            if (calleeKind != "transition" && !callables.contains(op.name))
+              fail("call has wrong callee kind");
+            if (calleeKind != "transition" && callableKinds.at(op.name) != calleeKind)
+              fail("call kind disagrees with declaration");
+            const auto &declAttrs = calleeKind == "transition"
+                                        ? transitions.at(op.name)->attributes
+                                        : callables.at(op.name)->attributes();
+            if (effects(required(op.attributes, "effects")) !=
+                effects(required(declAttrs, "effects")))
+              fail("call effects disagree with declaration");
+            const auto declaredEffects =
+                Syntax::effects(required(graph.attributes(), "effects"));
+            for (const auto &effect :
+                 Syntax::effects(required(op.attributes, "effects")))
+              if (std::none_of(
+                      declaredEffects.begin(), declaredEffects.end(),
+                      [&](const auto &declared) {
+                        return declared.str() == effect.str();
+                      }))
+                fail("call effect is not declared by enclosing callable");
+            if (calleeKind != "transition" && callables.at(op.name)->context()) {
+              auto target = callables.at(op.name)->context();
+              if (!effective || !target->hasSameIdentity(*effective))
+                fail("call requires a different nominal execution context");
+            }
           }
           if (effective) {
             for (const auto &effect : Syntax::effects(required(op.attributes, "effects"))) {
@@ -768,8 +783,9 @@ class Importer {
         }
         if (op.kind == graphir::CallableOperationKind::Call) {
           const auto calleeKind = required(op.attributes, "callee_kind");
-          SmallVector<Type> expectedInputs, expectedResults;
-          if (calleeKind != "transition") {
+          if (calleeKind != "gpu_builtin" && calleeKind != "host_builtin") {
+            SmallVector<Type> expectedInputs, expectedResults;
+            if (calleeKind != "transition") {
             const auto &target = *callables.at(op.name);
             for (const auto &param : target.parameters())
               if (!param.context) expectedInputs.push_back(valueType(Syntax::valueType(param.type)));
@@ -808,12 +824,13 @@ class Importer {
             for (auto type : signature.getInputs()) expectedInputs.push_back(instantiate(type));
             for (auto type : signature.getResults()) expectedResults.push_back(instantiate(type));
           }
-          if (op.operands.size() != expectedInputs.size()) fail("call argument count mismatch");
-          for (auto [arg, type] : llvm::zip_equal(op.operands, expectedInputs))
-            if (valueTypes.at(arg) != type) fail("call argument type mismatch");
-          auto result = valueType(Syntax::valueType(required(op.attributes, "type")));
-          if ((expectedResults.empty() && !isa<NoneType>(result)) ||
-              (!expectedResults.empty() && result != expectedResults.front())) fail("call result type mismatch");
+            if (op.operands.size() != expectedInputs.size()) fail("call argument count mismatch");
+            for (auto [arg, type] : llvm::zip_equal(op.operands, expectedInputs))
+              if (valueTypes.at(arg) != type) fail("call argument type mismatch");
+            auto result = valueType(Syntax::valueType(required(op.attributes, "type")));
+            if ((expectedResults.empty() && !isa<NoneType>(result)) ||
+                (!expectedResults.empty() && result != expectedResults.front())) fail("call result type mismatch");
+          }
         }
         ids.push_back(integer(id));
         if (defines(op)) available.insert(id);

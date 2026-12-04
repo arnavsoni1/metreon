@@ -415,6 +415,18 @@ BehavioralAutomaton extractStageAutomaton(
           justified = (jIt != yesAttrs.end() && jIt->second == "true");
         }
         if (!justified) aut.unprovedFairnessAssumptions.insert(*fairTag);
+      } else if (block.attributes.contains("role") &&
+                 block.attributes.at("role") == "for.header" &&
+                 term.operation && opById.contains(*term.operation)) {
+        const auto &forOp = *opById.at(*term.operation);
+        if (forOp.kind == graphir::CallableOperationKind::For &&
+            forOp.attributes.contains("iteration_kind") &&
+            forOp.attributes.at("iteration_kind") == "range") {
+          // Synthetic `$range_index` advances monotonically by +1 toward
+          // loop-invariant `end` on a finite integer domain, guaranteeing exit.
+          fairTag = "$bounded_range_for_" + std::to_string(block.id);
+          justified = true;
+        }
       }
 
       ProcessTransition tTrue;

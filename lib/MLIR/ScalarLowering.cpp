@@ -1,5 +1,6 @@
 #include "ScalarLowering.h"
 #include "CanonicalSyntax.h"
+#include "metreon/GraphIR/Composition.h"
 #include "metreon/MLIR/Dialect.h"
 #include "metreon/GraphIR/ControlFlow.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -10,6 +11,8 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/Support/Error.h"
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <set>
@@ -212,6 +215,119 @@ class ScalarCFGBuilder {
         source.requireContextUse(graph.context(), graphir::ContextUse::MetadataAttachment);
         state.addAttribute("context", FlatSymbolRefAttr::get(&context, graph.context()->identifier()));
       }
+      builder.setInsertionPointToEnd(output->getBody());
+      builder.create(state);
+    }
+
+    for (const auto &pipe : source.pipelineGraphs()) {
+      SmallVector<const graphir::StageGraph *> pipeStages;
+      SmallVector<const graphir::CompositionDefinition *> pipeEdges, pipeSchedules;
+      for (const auto &member : pipe.members) {
+        const auto target =
+            source.resourceGraphs().at(member.graph).references().at(member.member).target;
+        if (target.kind == graphir::DefinitionKind::Stage) {
+          pipeStages.push_back(&source.stageGraphs().at(target.index));
+        } else if (target.kind == graphir::DefinitionKind::PipelineEdge) {
+          pipeEdges.push_back(&source.compositionDefinitions().at(target.index));
+        } else if (target.kind == graphir::DefinitionKind::Schedule) {
+          pipeSchedules.push_back(&source.compositionDefinitions().at(target.index));
+        }
+      }
+      if (pipeStages.empty()) continue;
+
+      graphir::ContextMetadataRef stageCtx = pipeStages.front()->context();
+      bool launchable = static_cast<bool>(stageCtx) && stageCtx->hasIdentifier();
+      if (launchable) {
+        const auto ctxName = Syntax::type(stageCtx->name()).name.str();
+        launchable = ctxName.starts_with("Gpu::") && ctxName != "Gpu::Loop";
+      }
+      for (const auto *st : pipeStages) {
+        if (!launchable || !st->context() || !stageCtx->hasSameIdentity(*st->context())) {
+          launchable = false;
+          break;
+        }
+      }
+      for (const auto *edgeDef : pipeEdges) {
+        if (const auto stIt = edgeDef->attributes.find("storage");
+            stIt != edgeDef->attributes.end() && stIt->second != "gpu::shared") {
+          launchable = false;
+          break;
+        }
+      }
+      std::size_t fusedWorkers = 0;
+      std::uint64_t maxWarp = 0;
+      for (const auto *schedDef : pipeSchedules) {
+        for (const auto &rec : schedDef->records) {
+          if (rec.kind == "fused_kernel") {
+            ++fusedWorkers;
+          } else if (rec.kind == "placement") {
+            if (const auto uIt = rec.attributes.find("unit");
+                uIt != rec.attributes.end() && uIt->second == "warp") {
+              std::uint64_t wFirst = 0, wLast = 0;
+              if (const auto iIt = rec.attributes.find("index");
+                  iIt != rec.attributes.end()) {
+                (void)std::from_chars(iIt->second.data(),
+                                      iIt->second.data() + iIt->second.size(),
+                                      wFirst);
+              }
+              wLast = wFirst;
+              if (const auto eIt = rec.attributes.find("end");
+                  eIt != rec.attributes.end()) {
+                (void)std::from_chars(eIt->second.data(),
+                                      eIt->second.data() + eIt->second.size(),
+                                      wLast);
+              }
+              maxWarp = std::max(maxWarp, std::max(wFirst, wLast));
+            }
+          }
+        }
+      }
+      if (!launchable || fusedWorkers != 1) continue;
+
+      SmallVector<Type> types;
+      SmallVector<Attribute> parameters;
+      bool validParams = true;
+      for (const auto &pRec : pipe.parameters) {
+        const std::string rawType = pRec.attributes.at("type");
+        const bool isOut = pRec.attributes.at("direction") == "output";
+        const std::string effType =
+            (isOut && rawType == "f32") ? std::string("gpu::span<f32>") : rawType;
+        if (effType != "gpu::span<f32>" && effType != "index" &&
+            effType != "i32" && effType != "i64" && effType != "u64" &&
+            effType != "f32") {
+          validParams = false;
+          break;
+        }
+        Type mTy = scalar(effType);
+        types.push_back(mTy);
+        parameters.push_back(builder.getDictionaryAttr(
+            {builder.getNamedAttr("name", builder.getStringAttr(pRec.name)),
+             builder.getNamedAttr("type", TypeAttr::get(mTy)),
+             builder.getNamedAttr("ownership", builder.getStringAttr("none")),
+             builder.getNamedAttr(
+                 "source_type",
+                 sourceType(Syntax::valueType(effType).reference))}));
+      }
+      if (!validParams) continue;
+
+      source.requireContextUse(stageCtx, graphir::ContextUse::MetadataAttachment);
+      OperationState state(location(pipe.location), KernelOp::getOperationName());
+      state.addAttribute("sym_name", builder.getStringAttr(pipe.name));
+      state.addAttribute("function_type",
+                         TypeAttr::get(builder.getFunctionType(types, {})));
+      state.addAttribute("parameter_attrs", builder.getArrayAttr(parameters));
+      for (const auto *key :
+           {"result_attrs", "effects", "context_requirements", "deferred_body",
+            "deferred_cfg"})
+        state.addAttribute(key, builder.getArrayAttr({}));
+      state.addAttribute("execution_domain", builder.getStringAttr("Gpu"));
+      state.addAttribute(
+          "context", FlatSymbolRefAttr::get(&context, stageCtx->identifier()));
+      state.addAttribute(
+          "metreon.min_threads_per_block",
+          builder.getI64IntegerAttr(static_cast<int64_t>((maxWarp + 1) * 32)));
+      state.addAttribute("metreon.max_threads_per_block",
+                         builder.getI64IntegerAttr(1024));
       builder.setInsertionPointToEnd(output->getBody());
       builder.create(state);
     }

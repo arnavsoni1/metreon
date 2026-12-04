@@ -1,0 +1,135 @@
+context Gpu::Warp grants {gpu_load, gpu_store, gpu_warp_barrier} warp_ctx;
+context Gpu::Loop gpu_loop;
+context Host::Process grants {host_memory, host_io, gpu_alloc, gpu_free,
+                             gpu_copy, gpu_await, gpu_launch<warp_ctx>} host;
+context Host::Loop host_loop;
+
+protocol TileStream roles producer, consumer {
+    state Open {
+        producer -> consumer: tile(value: f32) => Open;
+        producer -> consumer: stop => End;
+    }
+
+    state End final;
+}
+
+pipeline WorkgroupSPSC(
+    input a: gpu::span<f32>,
+    input b: gpu::span<f32>,
+    output out: gpu::span<f32>
+) {
+    edge tiles: channel<TileStream> {
+        initial Open;
+        capacity 2;
+        storage gpu::shared;
+        scope block;
+        delivery uniform<Warp>;
+        backpressure cooperative;
+        publication acq_rel_workgroup;
+    }
+
+    stage prod(
+        @cx: warp_ctx;
+        src_a: gpu::span<f32>,
+        src_b: gpu::span<f32>,
+        ch: TileStream::producer<Open>
+    ) -> void {
+        f32 t0 = gpu::load(@cx; src_a, 0) + gpu::load(@cx; src_b, 0);
+        channel::send::tile(ch, t0);
+        f32 t1 = gpu::load(@cx; src_a, 1) + gpu::load(@cx; src_b, 1);
+        channel::send::tile(ch, t1);
+        f32 t2 = gpu::load(@cx; src_a, 2) + gpu::load(@cx; src_b, 2);
+        channel::send::tile(ch, t2);
+        f32 t3 = gpu::load(@cx; src_a, 3) + gpu::load(@cx; src_b, 3);
+        channel::send::tile(ch, t3);
+        channel::send::stop(ch);
+        return;
+    }
+
+    stage cons(
+        @cx: warp_ctx;
+        ch: TileStream::consumer<Open>,
+        dst: gpu::span<f32>
+    ) -> void {
+        index bid = gpu::block_id(@cx);
+        index tid = gpu::thread_id(@cx);
+        f32 v0 = channel::recv::tile(ch);
+        f32 v1 = channel::recv::tile(ch);
+        f32 v2 = channel::recv::tile(ch);
+        f32 v3 = channel::recv::tile(ch);
+        channel::recv::stop(ch);
+
+        f32 bias = 0.0;
+        for<@cx: gpu_loop> (i32 step) in 0..2 {
+            bias = bias + 0.5;
+        }
+
+        if (bid == 0) {
+            if (tid == 32) {
+                gpu::store(@cx; dst, 0, v0 * 2.0 + bias);
+                gpu::store(@cx; dst, 1, v1 * 2.0 + bias);
+                gpu::store(@cx; dst, 2, v2 * 2.0 + bias);
+                gpu::store(@cx; dst, 3, v3 * 2.0 + bias);
+            }
+        }
+        return;
+    }
+
+    topology {
+        a        => prod.src_a;
+        b        => prod.src_b;
+        prod.ch  =>[tiles] cons.ch;
+        cons.dst => out;
+    }
+
+    schedule sm89 {
+        kernel worker = fuse(prod, cons) {
+            blocks 1;
+        }
+
+        place prod on worker.warp[0];
+        place cons on worker.warp[1];
+    }
+}
+
+procedure main(@cx: host) -> i32 {
+    const index n = 4;
+    host::span<f32> a = host::alloc(@cx; n);
+    host::span<f32> b = host::alloc(@cx; n);
+    host::span<f32> out = host::alloc(@cx; n);
+
+    host::store(@cx; a, 0, 1.25);
+    host::store(@cx; b, 0, 2.75);
+    host::store(@cx; a, 1, -3.5);
+    host::store(@cx; b, 1, 7.5);
+    host::store(@cx; a, 2, 10.0);
+    host::store(@cx; b, 2, -2.5);
+    host::store(@cx; a, 3, 0.5);
+    host::store(@cx; b, 3, 0.25);
+
+    gpu::span<f32> da = gpu::alloc(@cx; n);
+    gpu::span<f32> db = gpu::alloc(@cx; n);
+    gpu::span<f32> dout = gpu::alloc(@cx; n);
+    gpu::upload(@cx; da, a);
+    gpu::upload(@cx; db, b);
+
+    gpu::launch::WorkgroupSPSC(@cx; 1, 64, da, db, dout);
+    gpu::wait(@cx);
+    gpu::download(@cx; dout, out);
+
+    for<@cx: host_loop> (index i) in 0..n {
+        f32 actual = host::load(@cx; out, i);
+        f32 expected = (host::load(@cx; a, i) + host::load(@cx; b, i)) * 2.0 + 1.0;
+        if (actual != expected) {
+            return 1;
+        }
+    }
+
+    gpu::free(@cx; da);
+    gpu::free(@cx; db);
+    gpu::free(@cx; dout);
+    host::free(@cx; a);
+    host::free(@cx; b);
+    host::free(@cx; out);
+    return 0;
+}

@@ -68,7 +68,24 @@ struct HostConversion : OpConversionPattern<HostIntrinsicOp> {
         auto declaration = rewriter.create<func::FuncOp>(op.getLoc(), symbol,
             rewriter.getFunctionType(args.getTypes(), op.getResultTypes()));
         declaration.setPrivate();
-        abi.push_back({symbol, kind.str(), kernel});
+        HostABI entry{symbol, kind.str(), kernel};
+        if (kind == "gpu::launch" && op.getCalleeAttr()) {
+          if (auto kOp = dyn_cast_or_null<KernelOp>(
+                  SymbolTable::lookupSymbolIn(container, op.getCalleeAttr()))) {
+            if (auto minA = kOp->getAttrOfType<IntegerAttr>(
+                    "metreon.min_threads_per_block")) {
+              entry.minThreadsPerBlock =
+                  static_cast<std::uint64_t>(minA.getInt());
+              entry.requireWarpMultiple = true;
+            }
+            if (auto maxA = kOp->getAttrOfType<IntegerAttr>(
+                    "metreon.max_threads_per_block")) {
+              entry.maxThreadsPerBlock =
+                  static_cast<std::uint64_t>(maxA.getInt());
+            }
+          }
+        }
+        abi.push_back(std::move(entry));
       }
       rewriter.replaceOpWithNewOp<func::CallOp>(op, symbol, op.getResultTypes(), args);
     }
@@ -79,8 +96,11 @@ struct HostConversion : OpConversionPattern<HostIntrinsicOp> {
 
 FailureOr<OwningOpRef<ModuleOp>> importHostExecution(const graphir::Module &source, MLIRContext &context) {
   try {
-    if (!source.resourceGraphs().empty() || !source.protocolGraphs().empty() || !source.pipelineGraphs().empty())
-      throw std::runtime_error("executable profile does not implement resource/protocol/pipeline execution");
+    const bool hasUserResources = llvm::any_of(
+        source.resourceGraphs(),
+        [](const auto &g) { return !g.attributes().contains("kind"); });
+    if (hasUserResources)
+      throw std::runtime_error("executable profile does not implement resource execution");
     SmallVector<const graphir::CallableGraph *> graphs;
     for (const auto &graph : source.procedureGraphs()) {
       const auto domain = graph.attributes().at("execution_domain");
@@ -152,6 +172,30 @@ LogicalResult verifyHostContexts(ModuleOp module) {
           target = kernel ? contextFor(kernel, kernel.getContextAttr()) : ContextOp{};
           if (!target || !nominal(target).starts_with("Gpu::") || nominal(target) == "Gpu::Loop") {
             reject(op, "launch requires a kernel with a nominal GPU execution context"); return;
+          }
+          auto kFnTy = kernel.getFunctionType();
+          if (intrinsic.getInputs().size() != 2 + kFnTy.getNumInputs()) {
+            reject(op, "GPU launch argument count disagrees with target kernel/pipeline contract"); return;
+          }
+          for (unsigned idx = 0; idx < kFnTy.getNumInputs(); ++idx) {
+            if (intrinsic.getInputs()[idx + 2].getType() != kFnTy.getInput(idx)) {
+              reject(op, "GPU launch argument type disagrees with target kernel/pipeline contract"); return;
+            }
+          }
+          if (auto minAttr = kernel->getAttrOfType<IntegerAttr>("metreon.min_threads_per_block")) {
+            const int64_t minT = minAttr.getInt();
+            const int64_t maxT = kernel->hasAttrOfType<IntegerAttr>("metreon.max_threads_per_block")
+                                     ? kernel->getAttrOfType<IntegerAttr>("metreon.max_threads_per_block").getInt()
+                                     : 1024;
+            if (auto cThreads = intrinsic.getInputs()[1].getDefiningOp<arith::ConstantOp>()) {
+              if (auto iAttr = dyn_cast<IntegerAttr>(cThreads.getValue())) {
+                const int64_t tVal = iAttr.getInt();
+                if (tVal < minT || tVal > maxT || (tVal % 32) != 0) {
+                  reject(op, "GPU pipeline launch threads-per-block violates warp-specialization schedule bounds");
+                  return;
+                }
+              }
+            }
           }
           required = "gpu_launch";
         }

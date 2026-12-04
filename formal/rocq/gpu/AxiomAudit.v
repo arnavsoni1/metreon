@@ -1,0 +1,39 @@
+(* Metreon GPU Certification Axiom Audit — every theorem must be Closed under the global context *)
+From Metreon.protocol Require Import BoundedQueueValidator.
+From Metreon.gpu Require Import
+  ContextTypestate
+  SIMTUniformity
+  MemoryAccessProtocol
+  AtomicRingBuffer
+  TranslationValidation.
+
+Print Assumptions ContextTypestate.loop_context_never_grants.
+Print Assumptions ContextTypestate.nominal_context_isolation.
+Print Assumptions ContextTypestate.context_region_hoisting_equiv.
+Print Assumptions ContextTypestate.address_space_isolation_sound.
+Print Assumptions ContextTypestate.pre_wait_loan_rejection.
+Print Assumptions ContextTypestate.stale_generation_rejection.
+Print Assumptions ContextTypestate.double_consumption_rejection.
+Print Assumptions ContextTypestate.check_context_module_sound.
+
+Print Assumptions SIMTUniformity.check_simt_wg_barrier_agreement.
+Print Assumptions SIMTUniformity.check_simt_sg_collective_agreement.
+
+Print Assumptions MemoryAccessProtocol.pair_drf_dec_sound.
+Print Assumptions MemoryAccessProtocol.check_access_protocol_sound.
+
+Print Assumptions BoundedQueueValidator.validate_certificate_sound.
+
+Print Assumptions AtomicRingBuffer.prod_enqueue_slot_disjoint.
+Print Assumptions AtomicRingBuffer.cons_dequeue_slot_owned.
+Print Assumptions AtomicRingBuffer.prod_enqueue_refines_fifo.
+Print Assumptions AtomicRingBuffer.cons_dequeue_refines_fifo.
+Print Assumptions AtomicRingBuffer.ring_buffer_credit_conservation.
+
+Print Assumptions TranslationValidation.promote_counted_loop_no_overflow.
+Print Assumptions TranslationValidation.promote_counted_loop_exact_trips.
+Print Assumptions TranslationValidation.rocdl_zext32_exact.
+Print Assumptions TranslationValidation.rocdl_sext32_corrupts_high_bit.
+Print Assumptions TranslationValidation.rocdl_private_as5_disjoint.
+Print Assumptions TranslationValidation.expanded_memref_abi_count.
+Print Assumptions TranslationValidation.check_translation_witness_sound.

@@ -1,4 +1,5 @@
 #include "metreon/GraphIR/Lowering.h"
+#include "metreon/GraphIR/Behavioral.h"
 #include "metreon/GraphIR/Composition.h"
 #include "metreon/Sema/CompositionValidator.h"
 
@@ -348,6 +349,34 @@ private:
       emit(CallableOperationKind::Assign, "void", {slot, value}, rhs, expression.location);
       body.push_back(std::move(control));
       return emit(CallableOperationKind::Load, "bool", {slot}, body, expression.location);
+    }
+    if (expression.kind == ast::ExpressionKind::Call &&
+        (info.calleeKind == "channel_send" || info.calleeKind == "channel_recv")) {
+      const bool isSend = (info.calleeKind == "channel_send");
+      const std::string endpointName = expression.arguments.at(0).name.str();
+      std::vector<CallableValueId> payloadOperands;
+      for (std::size_t idx = 1; idx < expression.arguments.size(); ++idx) {
+        if (const auto id = lowerExpression(expression.arguments[idx], body)) {
+          payloadOperands.push_back(*id);
+        }
+      }
+      auto chanOp = makeChannelAction(
+          graph_,
+          {isSend ? ChannelDirection::Send : ChannelDirection::Receive,
+           endpointName,
+           info.calleeName,
+           ChannelDeliveryMode::BlockingQueue,
+           /*transfersOwnership=*/false,
+           info.type.str(),
+           std::move(payloadOperands),
+           info.context ? contexts_.at(info.context->identifier)
+                        : ContextMetadataRef{},
+           expression.location});
+      const auto id = chanOp.id;
+      body.push_back(std::move(chanOp));
+      return info.type.reference.name.str() == "void"
+                 ? std::nullopt
+                 : std::optional<CallableValueId>{id};
     }
     std::vector<CallableValueId> operands;
     for (const auto &argument : expression.arguments) {
@@ -751,12 +780,12 @@ void lowerEntryStates(const ast::Module &source, Module &module,
 
 Module lowerModule(const ast::Module &sourceModule, std::string sourceName, bool contextOnly) {
   sema::validateContexts(sourceModule);
-  if (contextOnly && (!sourceModule.resources.empty() || !sourceModule.protocols.empty() || !sourceModule.pipelines.empty()))
-    throw DiagnosticError({"sema.context_only_profile", "context-only device execution supports contexts, kernels and device procedures; resource/protocol/pipeline execution is deferred", {}});
+  if (contextOnly && !sourceModule.resources.empty())
+    throw DiagnosticError({"sema.context_only_profile", "context-only device execution supports contexts, kernels, procedures, protocols and GPU pipelines; resource execution is deferred", {}});
   if (!contextOnly) {
     sema::validateResources(sourceModule);
-    sema::validateCompositions(sourceModule);
   }
+  sema::validateCompositions(sourceModule);
   const auto callableAnalysis = sema::validateCallables(sourceModule, contextOnly);
 
   Module graph(std::move(sourceName));

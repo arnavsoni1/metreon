@@ -35,5 +35,23 @@ CMakeUserPresets.json
 # Temporary testing files(directory)
 /tmp/
 
+# Rocq / Coq & extracted OCaml temporary build artifacts (staged under /tmp/ by CMake)
+*.vo
+*.vok
+*.vos
+*.glob
+.*.aux
+.lia.cache
+.nia.cache
+.coq-native/
+formal/rocq/**/validator_core.ml
+formal/rocq/**/validator_core.mli
+formal/rocq/validator_core.ml
+formal/rocq/validator_core.mli
+formal/rocq/**/*.cmi
+formal/rocq/**/*.cmx
+formal/rocq/**/*.o
+formal/rocq/metreon-rocq-validator
+
 # Local editor settings
 .vscode/

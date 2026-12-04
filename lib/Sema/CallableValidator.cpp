@@ -3,6 +3,8 @@
 #include "metreon/Basic/Diagnostic.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <unordered_set>
 #include <utility>
 
@@ -80,6 +82,7 @@ private:
   ast::ValueType call(const ast::Expression &expression);
   ast::ValueType gpuBuiltin(const ast::Expression &expression);
   ast::ValueType hostBuiltin(const ast::Expression &expression);
+  ast::ValueType channelBuiltin(const ast::Expression &expression);
   void match(const ast::Expression &expression, const ast::ValueType &actual,
              const ast::ValueType &expected);
   unsigned block(const ast::Statement &block, bool nested);
@@ -208,6 +211,7 @@ CallableAnalysis Validator::run() {
       if (name == "gpu::global_id" || name == "gpu::thread_id" || name == "gpu::block_id" ||
           name == "gpu::block_dim" || name == "gpu::barrier" || name == "gpu::warp_barrier" ||
           name == "gpu::load" || name == "gpu::store" ||
+          name.starts_with("channel::send::") || name.starts_with("channel::recv::") ||
           name.starts_with("gpu::launch::") || name == "gpu::alloc" || name == "gpu::free" ||
           name == "gpu::upload" || name == "gpu::download" || name == "gpu::wait" ||
           name == "host::alloc" || name == "host::free" || name == "host::load" ||
@@ -223,6 +227,10 @@ CallableAnalysis Validator::run() {
   add(module_.kernels, true);
   add(module_.procedures, false);
   for (const auto &pipeline : module_.pipelines) {
+    if (callables_.contains(pipeline.name.str()) || transitions_.contains(pipeline.name.str())) {
+      fail("duplicate_callable", "duplicate callable or pipeline `" + pipeline.name.str() + "`",
+           pipeline.location);
+    }
     add(pipeline.stages, false);
     for (const auto &stage : pipeline.stages)
       stagePipelines_.emplace(&stage, pipeline.name.str());
@@ -599,6 +607,8 @@ void Validator::infer(const ast::TypeReference &pattern,
 
 ast::ValueType Validator::call(const ast::Expression &expr) {
   const auto name = expr.name.str();
+  if (name.starts_with("channel::send::") || name.starts_with("channel::recv::"))
+    return channelBuiltin(expr);
   if (name.starts_with("gpu::launch::") || name == "gpu::alloc" || name == "gpu::free" ||
       name == "gpu::upload" || name == "gpu::download" || name == "gpu::wait" ||
       name == "host::alloc" || name == "host::free" || name == "host::load" ||
@@ -711,15 +721,105 @@ ast::ValueType Validator::hostBuiltin(const ast::Expression &expr) {
   if (name.starts_with("gpu::launch::")) {
     const auto target = name.substr(std::string("gpu::launch::").size());
     const auto found = callables_.find(target);
-    if (found == callables_.end() || !found->second.isKernel)
-      fail("unknown_kernel", "GPU launch must name a kernel", expr.location);
-    const auto *selected = analysis_.contexts.at(found->second.declaration);
-    if (!selected) fail("kernel_execution_context", "launched kernel must declare a GPU context", expr.location);
-    grant = simpleType("gpu_launch", expr.location).reference;
-    grant.arguments = {simpleType(selected->identifier, expr.location).reference};
-    inputs = {index, index};
-    for (const auto &parameter : found->second.declaration->parameters)
-      if (!parameter.isContextEvidence) inputs.push_back(parameter.type);
+    if (found != callables_.end() && found->second.isKernel) {
+      const auto *selected = analysis_.contexts.at(found->second.declaration);
+      if (!selected) fail("kernel_execution_context", "launched kernel must declare a GPU context", expr.location);
+      grant = simpleType("gpu_launch", expr.location).reference;
+      grant.arguments = {simpleType(selected->identifier, expr.location).reference};
+      inputs = {index, index};
+      for (const auto &parameter : found->second.declaration->parameters)
+        if (!parameter.isContextEvidence) inputs.push_back(parameter.type);
+    } else {
+      const auto pipeIt = std::find_if(
+          module_.pipelines.begin(), module_.pipelines.end(),
+          [&](const ast::PipelineDeclaration &p) { return p.name.str() == target; });
+      if (pipeIt == module_.pipelines.end())
+        fail("unknown_kernel", "GPU launch must name a kernel or GPU pipeline", expr.location);
+      if (pipeIt->stages.empty())
+        fail("pipeline_execution_context", "launched GPU pipeline requires at least one stage", expr.location);
+      const ast::ContextDeclaration *selected = nullptr;
+      for (const auto &stage : pipeIt->stages) {
+        const auto *stCtx = analysis_.contexts.at(&stage);
+        if (!stCtx || stCtx->name.components.size() < 2 ||
+            stCtx->name.components.front() != "Gpu" ||
+            stCtx->name.components.back() == "Loop")
+          fail("pipeline_execution_context",
+               "launched GPU pipeline stages must declare a Gpu execution context",
+               stage.location);
+        if (!selected)
+          selected = stCtx;
+        else if (selected != stCtx)
+          fail("pipeline_execution_context",
+               "launched GPU pipeline stages must share the same nominal execution context",
+               stage.location);
+      }
+      std::size_t fusedWorkers = 0;
+      std::uint64_t maxWarp = 0;
+      for (const auto &sched : pipeIt->schedules) {
+        fusedWorkers += sched.kernels.size();
+        for (const auto &pl : sched.placements) {
+          if (pl.unit == "warp") {
+            std::uint64_t wFirst = 0, wLast = 0;
+            (void)std::from_chars(pl.first.value.data(),
+                                  pl.first.value.data() + pl.first.value.size(),
+                                  wFirst);
+            wLast = wFirst;
+            if (pl.last) {
+              (void)std::from_chars(pl.last->value.data(),
+                                    pl.last->value.data() + pl.last->value.size(),
+                                    wLast);
+            }
+            maxWarp = std::max(maxWarp, std::max(wFirst, wLast));
+          }
+        }
+      }
+      if (fusedWorkers != 1)
+        fail("unsupported_pipeline_launch",
+             "host GPU pipeline launch requires a single fused workgroup kernel schedule",
+             expr.location);
+      const std::uint64_t minThreads = (maxWarp + 1) * 32;
+      if (expr.arguments.size() >= 3 &&
+          expr.arguments[2].kind == ast::ExpressionKind::Literal &&
+          expr.arguments[2].literal.kind == ast::LiteralKind::Integer) {
+        std::uint64_t tVal = 0;
+        const auto &lit = expr.arguments[2].literal.value;
+        const auto [pEnd, ec] =
+            std::from_chars(lit.data(), lit.data() + lit.size(), tVal);
+        if (ec == std::errc{} && pEnd == lit.data() + lit.size()) {
+          if (tVal < minThreads || tVal > 1024 || (tVal % 32) != 0)
+            fail("invalid_pipeline_launch_bounds",
+                 "GPU pipeline launch threads-per-block must be a warp multiple in [" +
+                     std::to_string(minThreads) + ", 1024]",
+                 expr.arguments[2].location);
+        }
+      }
+      for (const auto &edge : pipeIt->edges) {
+        for (const auto &prop : edge.properties) {
+          if (prop.name == "storage" && prop.str() != "gpu::shared")
+            fail("unsupported_pipeline_launch",
+                 "host GPU pipeline launch requires workgroup-shared (`gpu::shared`) channel edges",
+                 prop.location);
+        }
+      }
+      grant = simpleType("gpu_launch", expr.location).reference;
+      grant.arguments = {simpleType(selected->identifier, expr.location).reference};
+      inputs = {index, index};
+      for (const auto &param : pipeIt->parameters) {
+        const std::string pType = param.type.str();
+        if (param.direction == ast::PipelineDirection::Output && pType == "f32") {
+          inputs.push_back(gpuSpan);
+        } else if (pType == "gpu::span<f32>" || pType == "index" ||
+                   pType == "i32" || pType == "i64" || pType == "u64" ||
+                   pType == "f32") {
+          inputs.push_back(param.type);
+        } else {
+          fail("unsupported_pipeline_parameter",
+               "launched GPU pipeline parameter `" + param.name +
+                   "` must be gpu::span<f32>, index, i32, i64, u64 or f32",
+               param.location);
+        }
+      }
+    }
   } else if (name == "host::alloc" || name == "gpu::alloc") {
     inputs = {index};
     result = name == "host::alloc" ? hostSpan : gpuSpan;
@@ -749,6 +849,110 @@ ast::ValueType Validator::hostBuiltin(const ast::Expression &expr) {
   info.calleeKind = "host_builtin";
   info.calleeName = name;
   info.effects = {grant};
+  return result;
+}
+
+ast::ValueType Validator::channelBuiltin(const ast::Expression &expr) {
+  const auto name = expr.name.str();
+  if (!stagePipelines_.contains(current_))
+    fail("channel_outside_stage",
+         "channel send/recv intrinsics are only valid inside pipeline stages",
+         expr.location);
+  const bool isSend = name.starts_with("channel::send::");
+  const std::string msgName = name.substr(15);
+  if (msgName.empty() || msgName.find("::") != std::string::npos)
+    fail("invalid_channel_message",
+         "expected `channel::send::<message>` or `channel::recv::<message>`",
+         expr.location);
+  if (expr.arguments.empty() ||
+      expr.arguments[0].kind != ast::ExpressionKind::Reference ||
+      expr.arguments[0].name.components.size() != 1)
+    fail("invalid_channel_endpoint",
+         "first argument to `" + name + "` must name a stage protocol endpoint parameter",
+         expr.location);
+  const std::string epName = expr.arguments[0].name.str();
+  decltype(current_->parameters)::const_pointer epParam = nullptr;
+  for (const auto &p : current_->parameters) {
+    if (!p.isContextEvidence && p.name == epName) {
+      epParam = &p;
+      break;
+    }
+  }
+  if (!epParam || epParam->type.reference.name.components.size() < 2 ||
+      epParam->type.reference.arguments.size() != 1)
+    fail("invalid_channel_endpoint",
+         "`" + epName + "` is not a stage protocol endpoint parameter",
+         expr.arguments[0].location);
+
+  auto protoComps = epParam->type.reference.name.components;
+  const std::string role = protoComps.back();
+  protoComps.pop_back();
+  const std::string protoName =
+      ast::QualifiedName{protoComps, epParam->location}.str();
+  const auto protoIt = std::find_if(
+      module_.protocols.begin(), module_.protocols.end(),
+      [&](const ast::ProtocolDeclaration &pr) {
+        return pr.name.str() == protoName;
+      });
+  if (protoIt == module_.protocols.end())
+    fail("unknown_channel_protocol",
+         "unknown protocol `" + protoName + "` on stage endpoint `" + epName + "`",
+         epParam->location);
+
+  // Record endpoint expression info so AST expression map remains complete.
+  analysis_.expressions[&expr.arguments[0]].type = epParam->type;
+
+  decltype(protoIt->states.front().messages)::const_pointer matchedMsg = nullptr;
+  for (const auto &st : protoIt->states) {
+    for (const auto &msg : st.messages) {
+      if (msg.name != msgName) continue;
+      const std::string &actor = isSend ? msg.sender.name : msg.receiver.name;
+      if (actor == role) {
+        matchedMsg = &msg;
+        break;
+      }
+    }
+    if (matchedMsg) break;
+  }
+  if (!matchedMsg)
+    fail("invalid_channel_message",
+         "endpoint `" + epName + "` (`" + protoName + "::" + role +
+             "`) has no `" + msgName + "` " + (isSend ? "send" : "receive") +
+             " transition",
+         expr.location);
+  if (matchedMsg->payload.size() > 1)
+    fail("channel_payload_arity",
+         "GPU channel intrinsics support at most one payload field",
+         expr.location);
+
+  ast::ValueType result = simpleType("void", expr.location);
+  if (isSend) {
+    if (expr.arguments.size() != 1 + matchedMsg->payload.size())
+      fail("call_arity", "wrong argument count for `" + name + "`", expr.location);
+    if (matchedMsg->payload.size() == 1) {
+      if (contextOnly_ && matchedMsg->payload[0].type.str() != "f32")
+        fail("channel_payload_type",
+             "executable GPU channel payloads must have type `f32`",
+             expr.arguments[1].location);
+      match(expr.arguments[1], expression(expr.arguments[1]),
+            matchedMsg->payload[0].type);
+    }
+  } else {
+    if (expr.arguments.size() != 1)
+      fail("call_arity", "wrong argument count for `" + name + "`", expr.location);
+    if (matchedMsg->payload.size() == 1) {
+      if (contextOnly_ && matchedMsg->payload[0].type.str() != "f32")
+        fail("channel_payload_type",
+             "executable GPU channel payloads must have type `f32`",
+             expr.location);
+      result = matchedMsg->payload[0].type;
+    }
+  }
+
+  auto &info = analysis_.expressions[&expr];
+  info.context = context_;
+  info.calleeKind = isSend ? "channel_send" : "channel_recv";
+  info.calleeName = msgName;
   return result;
 }
 

@@ -28,6 +28,7 @@
 #include "mlir/Transforms/FoldUtils.h"
 #include "mlir/Transforms/Mem2Reg.h"
 
+#include <charconv>
 #include <functional>
 #include <map>
 #include <optional>
@@ -3220,6 +3221,22 @@ extractMLIRStageAutomaton(StageOp stageOp, const std::string &qualifiedName,
             justified = (getDictStr(tProps, "assumption_justified") == "true");
           }
           if (!justified) aut.unprovedFairnessAssumptions.insert(*fairTag);
+        } else if (getDictStr(bProps, "role") == "for.header") {
+          const std::string loopIdStr = getDictStr(bProps, "loop");
+          std::size_t loopOpId = 0;
+          if (!loopIdStr.empty()) {
+            (void)std::from_chars(loopIdStr.data(),
+                                  loopIdStr.data() + loopIdStr.size(), loopOpId);
+          }
+          if (opById.contains(static_cast<std::int64_t>(loopOpId))) {
+            DictionaryAttr fDict = opById[static_cast<std::int64_t>(loopOpId)];
+            if (getDictStr(fDict, "kind") == "for" &&
+                getDictStr(fDict.getAs<DictionaryAttr>("properties"),
+                           "iteration_kind") == "range") {
+              fairTag = "$bounded_range_for_" + std::to_string(idAttr.getInt());
+              justified = true;
+            }
+          }
         }
 
         verification::ProcessTransition trT;

@@ -15,7 +15,7 @@ set(METREON_PINNED_LLVM_MAJOR "18" CACHE STRING
 option(METREON_ALLOW_UNPINNED_MLIR
     "Allow configuring MLIR with an unpinned LLVM/MLIR major version" OFF)
 option(METREON_ENABLE_FORMAL_TOOLS
-    "Discover optional proof-assistant and SMT verification tools" OFF)
+    "Build and enforce certified Rocq/Coq GPU proof-assistant verification" ON)
 
 if(METREON_TEST_CUDA_EXECUTION AND NOT METREON_ENABLE_MLIR)
     message(FATAL_ERROR "METREON_TEST_CUDA_EXECUTION requires METREON_ENABLE_MLIR=ON")
@@ -23,7 +23,7 @@ endif()
 
 set(METREON_MLIR_ENABLED_BOOL false)
 set(METREON_ALLOW_UNPINNED_MLIR_BOOL false)
-set(METREON_ENABLE_FORMAL_TOOLS_BOOL false)
+set(METREON_ENABLE_FORMAL_TOOLS_BOOL true)
 set(METREON_CONFIGURED_LLVM_MAJOR "none")
 set(METREON_PROOF_ASSISTANT "")
 set(METREON_SMT_SOLVER "")
@@ -32,17 +32,61 @@ if(METREON_ALLOW_UNPINNED_MLIR)
     set(METREON_ALLOW_UNPINNED_MLIR_BOOL true)
 endif()
 
-if(METREON_ENABLE_FORMAL_TOOLS)
-    set(METREON_ENABLE_FORMAL_TOOLS_BOOL true)
-    find_program(METREON_FOUND_PROOF_ASSISTANT NAMES rocq coqc)
-    find_program(METREON_FOUND_SMT_SOLVER NAMES z3 cvc5)
-    if(METREON_FOUND_PROOF_ASSISTANT)
-        set(METREON_PROOF_ASSISTANT "${METREON_FOUND_PROOF_ASSISTANT}")
-    endif()
-    if(METREON_FOUND_SMT_SOLVER)
-        set(METREON_SMT_SOLVER "${METREON_FOUND_SMT_SOLVER}")
-    endif()
+find_program(METREON_COQC NAMES coqc rocq)
+find_program(METREON_OCAMLOPT NAMES ocamlopt ocamlopt.opt)
+find_program(METREON_FOUND_SMT_SOLVER NAMES z3 cvc5)
+if(NOT METREON_COQC OR NOT METREON_OCAMLOPT)
+    message(FATAL_ERROR
+        "Metreon requires Rocq/Coq (`coqc`/`rocq`) and OCaml (`ocamlopt`) to compile "
+        "and run mandatory certified GPU validators during compilation")
 endif()
+set(METREON_PROOF_ASSISTANT "${METREON_COQC}")
+if(METREON_FOUND_SMT_SOLVER)
+    set(METREON_SMT_SOLVER "${METREON_FOUND_SMT_SOLVER}")
+endif()
+
+set(METREON_ROCQ_SRC "${CMAKE_CURRENT_SOURCE_DIR}/formal/rocq")
+get_filename_component(METREON_ROCQ_BUILD_TAG "${CMAKE_CURRENT_BINARY_DIR}" NAME)
+set(METREON_ROCQ_BIN "${CMAKE_CURRENT_SOURCE_DIR}/tmp/formal-rocq/${METREON_ROCQ_BUILD_TAG}")
+set(METREON_ROCQ_TEST_DIR "${METREON_ROCQ_BIN}/witnesses")
+set(METREON_ROCQ_VALIDATOR "${METREON_ROCQ_BIN}/metreon-rocq-validator")
+set(METREON_ROCQ_AUDIT_LOG "${METREON_ROCQ_BIN}/axiom_audit.log")
+set(METREON_ROCQ_VFILES
+    "${METREON_ROCQ_SRC}/protocol/BoundedQueueValidator.v"
+    "${METREON_ROCQ_SRC}/gpu/ContextTypestate.v"
+    "${METREON_ROCQ_SRC}/gpu/SIMTUniformity.v"
+    "${METREON_ROCQ_SRC}/gpu/MemoryAccessProtocol.v"
+    "${METREON_ROCQ_SRC}/gpu/AtomicRingBuffer.v"
+    "${METREON_ROCQ_SRC}/gpu/TranslationValidation.v"
+    "${METREON_ROCQ_SRC}/gpu/AxiomAudit.v"
+    "${METREON_ROCQ_SRC}/gpu/ExtractValidator.v"
+    "${METREON_ROCQ_SRC}/gpu/validator_main.ml"
+)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tmp/formal-rocq")
+add_custom_command(
+    OUTPUT "${METREON_ROCQ_VALIDATOR}" "${METREON_ROCQ_AUDIT_LOG}"
+    COMMAND ${CMAKE_COMMAND} -E remove_directory "${METREON_ROCQ_BIN}"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${METREON_ROCQ_SRC}" "${METREON_ROCQ_BIN}"
+    COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/protocol/BoundedQueueValidator.v"
+    COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/ContextTypestate.v"
+    COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/SIMTUniformity.v"
+    COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/MemoryAccessProtocol.v"
+    COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/AtomicRingBuffer.v"
+    COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/TranslationValidation.v"
+    COMMAND bash -c "\"${METREON_COQC}\" -Q \"${METREON_ROCQ_BIN}\" Metreon \"${METREON_ROCQ_BIN}/gpu/AxiomAudit.v\" > \"${METREON_ROCQ_AUDIT_LOG}\""
+    COMMAND bash -c "cd \"${METREON_ROCQ_BIN}\" && \"${METREON_COQC}\" -Q \"${METREON_ROCQ_BIN}\" Metreon \"${METREON_ROCQ_BIN}/gpu/ExtractValidator.v\""
+    COMMAND "${METREON_OCAMLOPT}" -I "${METREON_ROCQ_BIN}"
+        "${METREON_ROCQ_BIN}/validator_core.mli"
+        "${METREON_ROCQ_BIN}/validator_core.ml"
+        "${METREON_ROCQ_BIN}/gpu/validator_main.ml"
+        -o "${METREON_ROCQ_VALIDATOR}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tmp/formal-rocq"
+    DEPENDS ${METREON_ROCQ_VFILES}
+    COMMENT "Compiling Rocq GPU verification proofs in tmp/formal-rocq and extracting metreon-rocq-validator"
+    VERBATIM
+)
+add_custom_target(metreon_rocq_gpu_validator ALL
+    DEPENDS "${METREON_ROCQ_VALIDATOR}" "${METREON_ROCQ_AUDIT_LOG}")
 
 if(METREON_ENABLE_MLIR)
     # LLVM's package configuration performs C dependency checks.
@@ -101,6 +145,7 @@ add_library(metreon_frontend
     lib/Verification/GPUOwnershipAndLoans.cpp
     lib/Verification/GPUMemoryAccessProtocol.cpp
     lib/Verification/Behavioral.cpp
+    lib/Verification/CertifiedWitness.cpp
 )
 
 target_include_directories(metreon_frontend
@@ -110,6 +155,7 @@ target_include_directories(metreon_frontend
 )
 
 metreon_enable_warnings(metreon_frontend)
+add_dependencies(metreon_frontend metreon_rocq_gpu_validator)
 
 if(METREON_ENABLE_MLIR)
     metreon_enable_warnings(metreon_dialect)
@@ -226,6 +272,12 @@ if(BUILD_TESTING)
                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-tests/cuda
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/AOTGPUExecutionTests.cmake)
             set_tests_properties(metreon.gpu.device.execution PROPERTIES LABELS "gpu;cuda" TIMEOUT 120)
+            add_test(NAME metreon.gpu.pipeline.execution COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=$<TARGET_FILE:metreonc>
+                -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/examples/workgroup_spsc_pipeline.mtr
+                -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-tests/cuda-pipeline
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/AOTGPUPipelineExecutionTests.cmake)
+            set_tests_properties(metreon.gpu.pipeline.execution PROPERTIES LABELS "gpu;cuda" TIMEOUT 120)
         endif()
         add_executable(metreon_gpu_lowering_tests tests/GPULoweringTests.cpp)
         target_link_libraries(metreon_gpu_lowering_tests PRIVATE metreon_gpu_lowering MLIRParser)
@@ -252,6 +304,11 @@ if(BUILD_TESTING)
         metreon_enable_warnings(metreon_gpu_ring_buffer_async_codegen_tests)
         add_test(NAME metreon.gpu.ring_buffer_async_codegen COMMAND metreon_gpu_ring_buffer_async_codegen_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/protocols_and_pipelines.mtr)
+        add_executable(metreon_gpu_pipeline_aot_regression_tests tests/GPUPipelineAOTRegressionTests.cpp)
+        target_link_libraries(metreon_gpu_pipeline_aot_regression_tests PRIVATE metreon_aot MLIRParser)
+        metreon_enable_warnings(metreon_gpu_pipeline_aot_regression_tests)
+        add_test(NAME metreon.gpu.pipeline.aot_regression COMMAND metreon_gpu_pipeline_aot_regression_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/workgroup_spsc_pipeline.mtr)
         add_executable(metreon_host_lowering_tests tests/HostLoweringTests.cpp)
         target_link_libraries(metreon_host_lowering_tests PRIVATE metreon_host_lowering MLIRParser)
         metreon_enable_warnings(metreon_host_lowering_tests)
@@ -371,6 +428,36 @@ if(BUILD_TESTING)
     add_test(NAME metreon.gpu.bounded_queues
         COMMAND metreon_gpu_bounded_queue_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/protocols_and_pipelines.mtr)
+
+    add_executable(metreon_gpu_pipeline_source_tests
+        tests/GPUPipelineSourceTests.cpp)
+    target_link_libraries(metreon_gpu_pipeline_source_tests
+        PRIVATE metreon_frontend)
+    metreon_enable_warnings(metreon_gpu_pipeline_source_tests)
+    add_test(NAME metreon.gpu.pipeline.source
+        COMMAND metreon_gpu_pipeline_source_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/workgroup_spsc_pipeline.mtr)
+
+    add_executable(metreon_gpu_certified_witness_tests
+        tests/GPUCertifiedWitnessTests.cpp)
+    target_link_libraries(metreon_gpu_certified_witness_tests
+        PRIVATE metreon_frontend)
+    metreon_enable_warnings(metreon_gpu_certified_witness_tests)
+    add_test(NAME metreon.gpu.certified_witness_export
+        COMMAND metreon_gpu_certified_witness_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/vector_add.mtr
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/workgroup_spsc_pipeline.mtr)
+
+    add_test(NAME metreon.gpu.rocq.witness_validator
+        COMMAND ${CMAKE_COMMAND}
+            -DROCQ_DIR=${METREON_ROCQ_SRC}
+            -DAUDIT_LOG=${METREON_ROCQ_AUDIT_LOG}
+            -DEXPORTER=$<TARGET_FILE:metreon_gpu_certified_witness_tests>
+            -DVALIDATOR=${METREON_ROCQ_VALIDATOR}
+            -DVECTOR_ADD=${CMAKE_CURRENT_SOURCE_DIR}/examples/vector_add.mtr
+            -DWORKGROUP_SPSC=${CMAKE_CURRENT_SOURCE_DIR}/examples/workgroup_spsc_pipeline.mtr
+            -DWORK_DIR=${METREON_ROCQ_TEST_DIR}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/GPURocqValidatorTests.cmake)
 
     if(NOT METREON_ENABLE_MLIR)
         find_program(METREON_STANDALONE_TABLEGEN
