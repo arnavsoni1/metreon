@@ -184,7 +184,8 @@ LogicalResult declarationGroup(Operation *op, Region &body) {
   for (auto &child : body.front()) {
     const bool allowed = isa<ProtocolOp>(op) ? isa<ProtocolStateOp>(child)
         : isa<ProtocolStateOp>(op) ? isa<MessageDeclOp>(child)
-        : isa<PipelineStateOp, EdgeOp, TopologyOp, ScheduleOp, StageOp>(child);
+        : isa<PipelineStateOp, EdgeOp, TopologyOp, ScheduleOp, StageOp,
+              ResourcePoolOp>(child);
     if (!allowed)
       return op->emitOpError("contains a non-declaration operation");
   }
@@ -219,8 +220,16 @@ LogicalResult ResourceOp::verifySymbolUses(SymbolTableCollection &tables) {
   return success();
 }
 LogicalResult StateOp::verify() {
-  if (auto scope = getAccumulatorScope(); scope && !application(*scope))
-    return emitOpError("invalid accumulator scope application");
+  if (auto scope = getAccumulatorScope()) {
+    if (!application(*scope))
+      return emitOpError("invalid accumulator scope application");
+    if (auto opAttr = scope->get("op")) {
+      auto opStr = dyn_cast<StringAttr>(opAttr);
+      if (!opStr || (opStr.getValue() != "add" && opStr.getValue() != "mul" &&
+                     opStr.getValue() != "max" && opStr.getValue() != "min"))
+        return emitOpError("accumulator scope `op` must be add, mul, max or min");
+    }
+  }
   return fields(*this, getFields(), true);
 }
 LogicalResult StateOp::verifySymbolUses(SymbolTableCollection &tables) {
@@ -236,10 +245,32 @@ LogicalResult TransitionDeclOp::verify() {
     return emitOpError("requires consumed self and exactly one resource successor");
   if (cast<DictionaryAttr>(getParameterAttrs()[getSelfIndex()]).getAs<StringAttr>("ownership") != "own")
     return emitOpError("self must be owned");
+  if (auto impl = getImplementation()) {
+    auto kind = impl->getAs<StringAttr>("kind");
+    if (!kind || kind.getValue().empty())
+      return emitOpError("implementation binding requires a non-empty `kind`");
+  }
   return success();
 }
 LogicalResult TransitionDeclOp::verifyRegions() {
-  if (!getBody().empty()) return emitOpError("implementation bodies are not supported by structural import");
+  if (getBody().empty()) return success();
+  if (getImplementation())
+    return emitOpError("implementation binding and inline body are mutually exclusive");
+  Block &entry = getBody().front();
+  if (entry.getArgumentTypes() != getFunctionType().getInputs())
+    return emitOpError("inline transition body entry arguments disagree with signature");
+  bool sawReturn = false;
+  for (Block &block : getBody()) {
+    if (block.empty() || !block.back().hasTrait<OpTrait::IsTerminator>())
+      return emitOpError("inline transition body blocks require explicit terminators");
+    if (auto ret = dyn_cast<TransitionReturnOp>(block.getTerminator())) {
+      sawReturn = true;
+      if (ret.getSuccessor().getType() != getFunctionType().getResult(0))
+        return ret.emitOpError("successor type disagrees with enclosing transition_decl");
+    }
+  }
+  if (!sawReturn)
+    return emitOpError("inline transition body requires at least one metreon.transition_return");
   return success();
 }
 LogicalResult TransitionDeclOp::verifySymbolUses(SymbolTableCollection &tables) {
@@ -295,6 +326,215 @@ LogicalResult AsyncWaitOp::verify() {
   return success();
 }
 LogicalResult AsyncWaitOp::verifySymbolUses(SymbolTableCollection &tables) {
+  return references(*this, tables);
+}
+
+namespace {
+StateOp resolveResourceState(Operation *op, Type type,
+                             SymbolTableCollection &tables,
+                             StringRef label) {
+  auto resTy = dyn_cast<ResourceType>(type);
+  if (!resTy) {
+    op->emitOpError() << label << " must have !metreon.resource type";
+    return {};
+  }
+  auto *sym = resolve(op, resTy.getState(), tables);
+  auto state = dyn_cast_or_null<StateOp>(sym);
+  if (!state) {
+    op->emitOpError() << label << " must reference a declared metreon.state";
+    return {};
+  }
+  return state;
+}
+
+bool stateHasField(StateOp state, StringRef fieldName) {
+  for (Attribute attr : state.getFields()) {
+    auto dict = dyn_cast<DictionaryAttr>(attr);
+    if (dict && dict.getAs<StringAttr>("name").getValue() == fieldName)
+      return true;
+  }
+  return false;
+}
+
+LogicalResult verifyOptionalContext(Operation *op, SymbolRefAttr ctxRef,
+                                    SymbolTableCollection &tables) {
+  if (!ctxRef) return success();
+  if (!dyn_cast_or_null<ContextOp>(resolve(op, ctxRef, tables)))
+    return op->emitOpError("context attribute must reference a metreon.context");
+  return success();
+}
+} // namespace
+
+LogicalResult TransitionReturnOp::verify() {
+  auto resTy = dyn_cast<ResourceType>(getSuccessor().getType());
+  if (!resTy)
+    return emitOpError("successor must be an owned !metreon.resource state");
+  auto parent = (*this)->getParentOfType<TransitionDeclOp>();
+  auto sig = parent.getFunctionType();
+  if (sig.getNumResults() != 1 || resTy != sig.getResult(0))
+    return emitOpError("successor type disagrees with enclosing transition_decl result");
+  return success();
+}
+
+LogicalResult ResourcePoolOp::verify() {
+  const int64_t space = getAddressSpace();
+  if (space != 0 && space != 1 && space != 3 && space != 5)
+    return emitOpError("address_space must be 0 (host), 1 (global), 3 (shared), or 5 (private)");
+  return success();
+}
+LogicalResult ResourcePoolOp::verifySymbolUses(SymbolTableCollection &tables) {
+  if (!dyn_cast_or_null<ResourceOp>(resolve(*this, getResource(), tables)))
+    return emitOpError("resource attribute must reference a metreon.resource");
+  return references(*this, tables);
+}
+
+LogicalResult StateConstructOp::verify() {
+  if (!isa<ResourceType>(getResult().getType()))
+    return emitOpError("result must be an owned !metreon.resource state");
+  if (getSlotIndex() && !getPool())
+    return emitOpError("slot_index requires a resource_pool reference");
+  for (Type t : getFieldValues().getTypes()) {
+    if (!payloadType(t))
+      return emitOpError("field_values must have valid payload types");
+  }
+  return success();
+}
+LogicalResult StateConstructOp::verifySymbolUses(SymbolTableCollection &tables) {
+  auto state = resolveResourceState(*this, getResult().getType(), tables, "result");
+  if (!state) return failure();
+  auto owner = state->getParentOfType<ResourceOp>();
+  bool isEntry = false;
+  for (Attribute ref : owner.getEntryStates()) {
+    if (cast<FlatSymbolRefAttr>(ref).getValue() == state.getSymName()) {
+      isEntry = true;
+      break;
+    }
+  }
+  if (!isEntry)
+    return emitOpError("state_construct target must be a declared entry state of its resource");
+  if (getFieldValues().size() != state.getFields().size())
+    return emitOpError("field_values count disagrees with state field count");
+  if (auto poolRef = getPoolAttr()) {
+    auto pool = dyn_cast_or_null<ResourcePoolOp>(resolve(*this, poolRef, tables));
+    if (!pool)
+      return emitOpError("pool attribute must reference a metreon.resource_pool");
+    if (resolve(pool, pool.getResource(), tables) != owner)
+      return emitOpError("resource_pool targets a different resource");
+  }
+  if (failed(verifyOptionalContext(*this, getExecutionContextAttr(), tables)))
+    return failure();
+  return references(*this, tables);
+}
+
+LogicalResult StateExtractOp::verify() {
+  if (!isa<ResourceType>(getHandle().getType()))
+    return emitOpError("handle must be an owned !metreon.resource state");
+  if (getFieldName().empty())
+    return emitOpError("field_name must be non-empty");
+  if (!payloadType(getValue().getType()))
+    return emitOpError("extracted value must have a valid payload type");
+  return success();
+}
+LogicalResult StateExtractOp::verifySymbolUses(SymbolTableCollection &tables) {
+  auto state = resolveResourceState(*this, getHandle().getType(), tables, "handle");
+  if (!state) return failure();
+  if (!stateHasField(state, getFieldName()))
+    return emitOpError("field_name is not declared on the resource state");
+  if (failed(verifyOptionalContext(*this, getContextAttr(), tables)))
+    return failure();
+  return references(*this, tables);
+}
+
+LogicalResult StateUpdateOp::verify() {
+  if (!isa<ResourceType>(getHandle().getType()))
+    return emitOpError("handle must be an owned !metreon.resource state");
+  if (getUpdated().getType() != getHandle().getType())
+    return emitOpError("updated result must preserve the exact resource state type");
+  if (getFieldName().empty())
+    return emitOpError("field_name must be non-empty");
+  if (!payloadType(getValue().getType()))
+    return emitOpError("updated field value must have a valid payload type");
+  return success();
+}
+LogicalResult StateUpdateOp::verifySymbolUses(SymbolTableCollection &tables) {
+  auto state = resolveResourceState(*this, getHandle().getType(), tables, "handle");
+  if (!state) return failure();
+  if (!stateHasField(state, getFieldName()))
+    return emitOpError("field_name is not declared on the resource state");
+  if (failed(verifyOptionalContext(*this, getContextAttr(), tables)))
+    return failure();
+  return references(*this, tables);
+}
+
+LogicalResult ResourceDropOp::verify() {
+  if (!isa<ResourceType>(getHandle().getType()))
+    return emitOpError("handle must be an owned !metreon.resource state");
+  return success();
+}
+LogicalResult ResourceDropOp::verifySymbolUses(SymbolTableCollection &tables) {
+  auto state = resolveResourceState(*this, getHandle().getType(), tables, "handle");
+  if (!state) return failure();
+  const StringRef life = state.getLifecycle();
+  if (life != "droppable" && life != "terminal")
+    return emitOpError("resource_drop requires a state with droppable or terminal lifecycle");
+  if (failed(verifyOptionalContext(*this, getContextAttr(), tables)))
+    return failure();
+  return references(*this, tables);
+}
+
+LogicalResult AccumulatorInitOp::verify() {
+  if (!isa<ResourceType>(getHandle().getType()))
+    return emitOpError("handle must be an owned !metreon.resource state");
+  if (getUpdated().getType() != getHandle().getType())
+    return emitOpError("updated result must preserve the exact resource state type");
+  return success();
+}
+LogicalResult AccumulatorInitOp::verifySymbolUses(SymbolTableCollection &tables) {
+  auto state = resolveResourceState(*this, getHandle().getType(), tables, "handle");
+  if (!state) return failure();
+  if (!state.getAccumulatorScope())
+    return emitOpError("accumulator_init requires an accumulator-annotated resource state");
+  if (failed(verifyOptionalContext(*this, getContextAttr(), tables)))
+    return failure();
+  return references(*this, tables);
+}
+
+LogicalResult AccumulatorUpdateOp::verify() {
+  if (!isa<ResourceType>(getHandle().getType()))
+    return emitOpError("handle must be an owned !metreon.resource state");
+  if (getUpdated().getType() != getHandle().getType())
+    return emitOpError("updated result must preserve the exact resource state type");
+  if (!isa<IntegerType, FloatType>(getDelta().getType()))
+    return emitOpError("delta must be a scalar integer or floating-point value");
+  return success();
+}
+LogicalResult AccumulatorUpdateOp::verifySymbolUses(SymbolTableCollection &tables) {
+  auto state = resolveResourceState(*this, getHandle().getType(), tables, "handle");
+  if (!state) return failure();
+  if (!state.getAccumulatorScope())
+    return emitOpError("accumulator_update requires an accumulator-annotated resource state");
+  if (failed(verifyOptionalContext(*this, getContextAttr(), tables)))
+    return failure();
+  return references(*this, tables);
+}
+
+LogicalResult AccumulatorFinalizeOp::verify() {
+  if (!isa<ResourceType>(getHandle().getType()) ||
+      !isa<ResourceType>(getFinalized().getType()))
+    return emitOpError("handle and finalized result must be owned !metreon.resource states");
+  return success();
+}
+LogicalResult AccumulatorFinalizeOp::verifySymbolUses(SymbolTableCollection &tables) {
+  auto srcState = resolveResourceState(*this, getHandle().getType(), tables, "handle");
+  if (!srcState) return failure();
+  if (!srcState.getAccumulatorScope())
+    return emitOpError("accumulator_finalize requires an accumulator-annotated source state");
+  auto dstState = resolveResourceState(*this, getFinalized().getType(), tables, "finalized");
+  if (!dstState) return failure();
+  if (srcState->getParentOfType<ResourceOp>() != dstState->getParentOfType<ResourceOp>())
+    return emitOpError("accumulator_finalize source and target states must belong to the same resource");
+  if (failed(verifyOptionalContext(*this, getContextAttr(), tables)))
+    return failure();
   return references(*this, tables);
 }
 

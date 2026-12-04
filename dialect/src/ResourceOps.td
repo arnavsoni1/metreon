@@ -14,6 +14,29 @@ def Metreon_ResourceLifecycleAttr : StringBasedAttr<And<[
         "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"droppable\"">
 ]>, "resource lifecycle ('unspecified', 'must_complete', 'terminal' or 'droppable')">;
 
+def Metreon_SoAPolicyAttr : StringBasedAttr<And<[
+  StrAttr.predicate,
+  CPred<"::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"shared_pool\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"global_pool\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"local_slot\"">
+]>, "resource SoA layout policy ('shared_pool', 'global_pool' or 'local_slot')">;
+
+def Metreon_AccumulatorScopeAttr : StringBasedAttr<And<[
+  StrAttr.predicate,
+  CPred<"::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"warp\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"block\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"cluster\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"device\"">
+]>, "accumulator reduction scope ('warp', 'block', 'cluster' or 'device')">;
+
+def Metreon_AccumulatorOpAttr : StringBasedAttr<And<[
+  StrAttr.predicate,
+  CPred<"::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"add\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"mul\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"max\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"min\"">
+]>, "accumulator reduction operator ('add', 'mul', 'max' or 'min')">;
+
 def Metreon_ResourceOp : Metreon_Op<"resource", [
   Symbol, SymbolTable, IsolatedFromAbove, GraphRegionNoTerminator,
   DeclareOpInterfaceMethods<SymbolUserOpInterface>
@@ -45,7 +68,8 @@ def Metreon_ResourceOp : Metreon_Op<"resource", [
     SymbolNameAttr:$sym_name,
     OptionalAttr<StrAttr>:$sym_visibility,
     DictArrayAttr:$generic_parameters,
-    FlatSymbolRefArrayAttr:$entry_states
+    FlatSymbolRefArrayAttr:$entry_states,
+    OptionalAttr<Metreon_SoAPolicyAttr>:$soa_policy
   );
   let regions = (region SizedRegion<1>:$body);
 
@@ -237,6 +261,181 @@ def Metreon_AsyncWaitOp : Metreon_Op<"async_wait", [
     StrAttr:$generation,
     SymbolRefAttr:$context
   );
+  let hasVerifier = 1;
+}
+
+def Metreon_TransitionReturnOp : Metreon_Op<"transition_return", [
+  Terminator, HasParent<"TransitionDeclOp">, Pure
+]> {
+  let summary = "Return the successor resource state from a transition implementation body";
+  let description = [{
+    Terminates a block inside a `metreon.transition_decl` implementation region
+    by yielding the single owned successor `!metreon.resource<...>` value whose
+    type matches the enclosing transition declaration's result signature.
+  }];
+  let arguments = (ins AnyType:$successor);
+  let hasVerifier = 1;
+}
+
+def Metreon_ResourcePoolOp : Metreon_Op<"resource_pool", [
+  Symbol, DeclareOpInterfaceMethods<SymbolUserOpInterface>
+]> {
+  let summary = "Declare a MemRef Structure-of-Arrays (SoA) backing pool for a resource";
+  let description = [{
+    Declares a module-level or pipeline-level SoA backing pool for instances of
+    `resource` in `address_space` (`0` host, `1` global, `3` workgroup shared,
+    `5` private), with optional fixed slot `capacity` and fixed `tile_extent`.
+    Physical lowering converts this pool into one contiguous `memref` bank per
+    unified resource state field.
+  }];
+  let arguments = (ins
+    SymbolNameAttr:$sym_name,
+    OptionalAttr<StrAttr>:$sym_visibility,
+    SymbolRefAttr:$resource,
+    OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$capacity,
+    ConfinedAttr<I64Attr, [IntNonNegative]>:$address_space,
+    OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$tile_extent
+  );
+  let hasVerifier = 1;
+}
+
+def Metreon_StateConstructOp : Metreon_Op<"state_construct", [
+  AttrSizedOperandSegments,
+  DeclareOpInterfaceMethods<SymbolUserOpInterface>,
+  MemoryEffects<[MemWrite, MemAlloc]>
+]> {
+  let summary = "Materialize an owned entry state for a resource";
+  let description = [{
+    Constructs an owned `!metreon.resource<@R::@S, ...>` handle in a declared
+    entry state of `@R`, optionally bound to a `metreon.resource_pool` and
+    `slot_index`, initializing the ordered state fields from `field_values`.
+  }];
+  let arguments = (ins
+    OptionalAttr<SymbolRefAttr>:$pool,
+    Optional<Index>:$slot_index,
+    Variadic<AnyType>:$field_values,
+    OptionalAttr<SymbolRefAttr>:$execution_context
+  );
+  let results = (outs AnyType:$result);
+  let hasVerifier = 1;
+}
+
+def Metreon_StateExtractOp : Metreon_Op<"state_extract", [
+  DeclareOpInterfaceMethods<SymbolUserOpInterface>,
+  MemoryEffects<[MemRead]>
+]> {
+  let summary = "Read a named field or tile element from a live resource state";
+  let description = [{
+    Projects `field_name` (and optional `element_index` for tiled fields) from
+    a live `!metreon.resource<@R::@S, ...>` handle without consuming it. Loan
+    verification rejects reads on fields held under an active exclusive async
+    write loan.
+  }];
+  let arguments = (ins
+    AnyType:$handle,
+    StrAttr:$field_name,
+    Optional<Index>:$element_index,
+    OptionalAttr<SymbolRefAttr>:$context
+  );
+  let results = (outs AnyType:$value);
+  let hasVerifier = 1;
+}
+
+def Metreon_StateUpdateOp : Metreon_Op<"state_update", [
+  DeclareOpInterfaceMethods<SymbolUserOpInterface>,
+  MemoryEffects<[MemWrite]>
+]> {
+  let summary = "Update a named field or tile element while preserving resource state";
+  let description = [{
+    Consumes `handle` and produces an updated handle of the identical
+    `!metreon.resource<@R::@S, ...>` type after writing `value` to `field_name`
+    (optionally at `element_index` for tiled fields).
+  }];
+  let arguments = (ins
+    AnyType:$handle,
+    StrAttr:$field_name,
+    AnyType:$value,
+    Optional<Index>:$element_index,
+    OptionalAttr<SymbolRefAttr>:$context
+  );
+  let results = (outs AnyType:$updated);
+  let hasVerifier = 1;
+}
+
+def Metreon_ResourceDropOp : Metreon_Op<"resource_drop", [
+  DeclareOpInterfaceMethods<SymbolUserOpInterface>,
+  MemoryEffects<[MemFree]>
+]> {
+  let summary = "Explicitly drop an owned droppable or terminal resource handle";
+  let description = [{
+    Consumes and releases an owned `!metreon.resource<@R::@S, ...>` handle
+    whose target `metreon.state` declares lifecycle `droppable` or `terminal`.
+    Dropping `must_complete` or `unspecified` states is rejected by verification.
+  }];
+  let arguments = (ins
+    AnyType:$handle,
+    OptionalAttr<SymbolRefAttr>:$context
+  );
+  let hasVerifier = 1;
+}
+
+def Metreon_AccumulatorInitOp : Metreon_Op<"accumulator_init", [
+  DeclareOpInterfaceMethods<SymbolUserOpInterface>,
+  MemoryEffects<[MemWrite]>
+]> {
+  let summary = "Initialize an accumulator-scoped resource state to its identity value";
+  let description = [{
+    Consumes an accumulator-annotated resource state handle and initializes its
+    reduction storage to the identity element of `op` under `scope` and the
+    compile-time execution `context`.
+  }];
+  let arguments = (ins
+    AnyType:$handle,
+    Metreon_AccumulatorScopeAttr:$scope,
+    Metreon_AccumulatorOpAttr:$op,
+    SymbolRefAttr:$context
+  );
+  let results = (outs AnyType:$updated);
+  let hasVerifier = 1;
+}
+
+def Metreon_AccumulatorUpdateOp : Metreon_Op<"accumulator_update", [
+  DeclareOpInterfaceMethods<SymbolUserOpInterface>,
+  MemoryEffects<[MemRead, MemWrite]>
+]> {
+  let summary = "Contribute a partial scalar value into an accumulator resource state";
+  let description = [{
+    Consumes an accumulator-annotated resource state handle and folds a
+    per-thread or per-lane scalar `delta` into the accumulator under `context`,
+    returning the updated resource state handle.
+  }];
+  let arguments = (ins
+    AnyType:$handle,
+    AnyType:$delta,
+    SymbolRefAttr:$context
+  );
+  let results = (outs AnyType:$updated);
+  let hasVerifier = 1;
+}
+
+def Metreon_AccumulatorFinalizeOp : Metreon_Op<"accumulator_finalize", [
+  DeclareOpInterfaceMethods<SymbolUserOpInterface>,
+  MemoryEffects<[MemRead, MemWrite]>
+]> {
+  let summary = "Execute a scoped reduction and commit an accumulator resource state";
+  let description = [{
+    Consumes an accumulator-annotated resource state handle, performs the
+    scoped reduction (`warp`, `block`, `cluster`, or `device`) for operator `op`
+    under `context`, and returns a handle of either the same state or a sibling
+    finalized state of the same resource.
+  }];
+  let arguments = (ins
+    AnyType:$handle,
+    Metreon_AccumulatorScopeAttr:$scope,
+    Metreon_AccumulatorOpAttr:$op,
+    SymbolRefAttr:$context
+  );
+  let results = (outs AnyType:$finalized);
   let hasVerifier = 1;
 }
 
