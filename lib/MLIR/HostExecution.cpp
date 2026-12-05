@@ -1,22 +1,30 @@
 #include "metreon/MLIR/HostExecution.h"
 #include "metreon/MLIR/Dialect.h"
 #include "metreon/MLIR/GPUVerification.h"
+#include "metreon/MLIR/ResourceDialectLowering.h"
+#include "metreon/MLIR/ResourceLowering.h"
 #include "CanonicalSyntax.h"
 #include "ScalarLowering.h"
 
+#include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
+#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Transforms/Passes.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 #include <map>
+#include <set>
 #include <stdexcept>
 
 using namespace mlir;
@@ -96,17 +104,71 @@ struct HostConversion : OpConversionPattern<HostIntrinsicOp> {
 
 FailureOr<OwningOpRef<ModuleOp>> importHostExecution(const graphir::Module &source, MLIRContext &context) {
   try {
-    const bool hasUserResources = llvm::any_of(
-        source.resourceGraphs(),
-        [](const auto &g) { return !g.attributes().contains("kind"); });
-    if (hasUserResources)
-      throw std::runtime_error("executable profile does not implement resource execution");
+    // Select all `Host` procedures plus all `context_independent` procedures
+    // except uncalled resource/view/buffer typestate helpers (so device-side
+    // resource helpers can coexist with host AoT while preserving platform ABI
+    // symbol conflict checks on ordinary context-independent procedures).
+    auto hasResourceOrAbstractType = [](const graphir::CallableGraph &g) {
+      auto isResTy = [](const std::string &t) {
+        return t.starts_with("own ") || t.find("::") != std::string::npos ||
+               t.find("view<") != std::string::npos ||
+               t.find("buffer<") != std::string::npos;
+      };
+      for (const auto &p : g.parameters()) {
+        if (!p.context && isResTy(p.type)) return true;
+      }
+      if (auto it = g.attributes().find("return_type");
+          it != g.attributes().end() && isResTy(it->second)) {
+        return true;
+      }
+      bool usesResOp = false;
+      graphir::walkCallableOperations(g.body(), [&](const auto &op) {
+        using Kind = graphir::CallableOperationKind;
+        if (op.kind == Kind::ResourceConstruct || op.kind == Kind::ResourceFieldRead ||
+            op.kind == Kind::ResourceFieldWrite || op.kind == Kind::ResourceDrop ||
+            op.kind == Kind::AccumulatorInit || op.kind == Kind::AccumulatorUpdate ||
+            op.kind == Kind::AccumulatorFinalize ||
+            (op.kind == Kind::Call && op.attributes.contains("callee_kind") &&
+             op.attributes.at("callee_kind") == "transition")) {
+          usesResOp = true;
+        }
+      });
+      return usesResOp;
+    };
+
+    std::map<std::string, const graphir::CallableGraph *> procByName;
+    for (const auto &g : source.procedureGraphs()) procByName.emplace(g.name(), &g);
+
     SmallVector<const graphir::CallableGraph *> graphs;
+    std::set<std::string> selected;
     for (const auto &graph : source.procedureGraphs()) {
       const auto domain = graph.attributes().at("execution_domain");
       if (domain == "Gpu") continue;
-      if (domain != "Host" && domain != "context_independent") throw std::runtime_error("executable host body has a non-host domain");
+      if (domain != "Host" && domain != "context_independent")
+        throw std::runtime_error("executable host body has a non-host domain");
+      if (domain == "context_independent" && hasResourceOrAbstractType(graph))
+        continue;
       graphs.push_back(&graph);
+      selected.insert(graph.name());
+    }
+    // Also pull in any context-independent resource helper actually called by host.
+    for (std::size_t i = 0; i < graphs.size(); ++i) {
+      graphir::walkCallableOperations(graphs[i]->body(), [&](const auto &op) {
+        if (op.kind != graphir::CallableOperationKind::Call) return;
+        auto it = op.attributes.find("callee_kind");
+        if (it == op.attributes.end() || it->second != "procedure") return;
+        auto pIt = procByName.find(op.name);
+        if (pIt == procByName.end()) return;
+        const auto dom = pIt->second->attributes().at("execution_domain");
+        if (dom != "Host" && dom != "context_independent")
+          throw std::runtime_error("executable host body calls a non-host procedure");
+        if (selected.insert(op.name).second) graphs.push_back(pIt->second);
+      });
+    }
+
+    bool hostUsesResources = false;
+    for (const auto *graphPtr : graphs) {
+      const auto &graph = *graphPtr;
       auto check = [&](const graphir::ContextMetadataRef &metadata, bool loop) {
         if (!metadata) return;
         source.requireContextUse(metadata, graphir::ContextUse::MetadataAttachment);
@@ -122,15 +184,33 @@ FailureOr<OwningOpRef<ModuleOp>> importHostExecution(const graphir::Module &sour
         using Kind = graphir::CallableOperationKind;
         if (graphir::isBehavioralOrAsyncOperation(op.kind))
           throw std::runtime_error("host execution profile does not yet lower behavioral channel or async operations");
+        if (op.kind == Kind::ResourceConstruct || op.kind == Kind::ResourceFieldRead ||
+            op.kind == Kind::ResourceFieldWrite || op.kind == Kind::ResourceDrop) {
+          hostUsesResources = true;
+        }
+        if (op.kind == Kind::AccumulatorInit || op.kind == Kind::AccumulatorUpdate ||
+            op.kind == Kind::AccumulatorFinalize) {
+          throw std::runtime_error("host execution cannot run GPU warp/block/device accumulators");
+        }
         if (op.kind == Kind::ContextRegion && !op.context)
           throw std::runtime_error("host context region has no declared context");
         if ((op.kind == Kind::For || op.kind == Kind::While || op.kind == Kind::Until || op.kind == Kind::Loop) && !op.loopContext)
           throw std::runtime_error("host loop has no Host::Loop evidence");
         check(effective, false); check(op.loopContext, true);
-        if (op.kind == graphir::CallableOperationKind::Call && op.attributes.at("callee_kind") != "procedure" &&
-            op.attributes.at("callee_kind") != "host_builtin")
-          throw std::runtime_error("host execution cannot consume device/resource intrinsics");
+        if (op.kind == graphir::CallableOperationKind::Call) {
+          const auto &ck = op.attributes.at("callee_kind");
+          if (ck == "transition") {
+            hostUsesResources = true;
+          } else if (ck != "procedure" && ck != "host_builtin") {
+            throw std::runtime_error("host execution cannot consume device/resource intrinsics");
+          }
+        }
       });
+    }
+    if (hostUsesResources) {
+      auto result = lowerGraphIRResourcesToMetreonDialect(source, context);
+      if (failed(result) || failed(verifyHostContexts(**result))) return failure();
+      return std::move(*result);
     }
     auto result = detail::lowerScalarCFG(source, graphs, context, 64, false, true);
     if (failed(result) || failed(verifyHostContexts(**result))) return failure();
@@ -212,9 +292,33 @@ LogicalResult verifyHostContexts(ModuleOp module) {
         if (type.getMemorySpace()) reject(op, "host code cannot dereference a GPU address");
         if (!isa_and_nonnull<memref::AllocaOp>(memory.getDefiningOp()) && (!ambient || !grant(ambient, "host_memory")))
           reject(op, "host memory access requires host_memory authority");
-      } else if (isa<AsyncCopyOp, AsyncWaitOp, TransitionOp>(op)) {
-        // Verified by verifyGPUContextHierarchyAndLoans below.
-      } else if (!isa<func::FuncOp, func::ReturnOp, memref::AllocaOp, memref::DeallocOp>(op) &&
+      } else if (isa<AsyncCopyOp, AsyncWaitOp, TransitionOp, StateConstructOp,
+                     StateExtractOp, StateUpdateOp, ResourceDropOp>(op)) {
+        // Cross-space check: host code cannot construct/use GPU-space resources.
+        if (auto sc = dyn_cast<StateConstructOp>(op)) {
+          if (auto pRef = sc.getPoolAttr()) {
+            if (auto pool = dyn_cast_or_null<ResourcePoolOp>(
+                    SymbolTable::lookupNearestSymbolFrom(op, pRef))) {
+              if (pool.getAddressSpace() != 0)
+                reject(op, "host code cannot construct a GPU-address-space resource pool slot");
+            }
+          }
+          if (auto rt = dyn_cast<ResourceType>(sc.getResult().getType())) {
+            if (auto resOp = dyn_cast_or_null<ResourceOp>(
+                    SymbolTable::lookupNearestSymbolFrom(
+                        op, FlatSymbolRefAttr::get(
+                                op->getContext(),
+                                rt.getState().getRootReference())))) {
+              if (auto pol = resOp.getSoaPolicy();
+                  pol && (*pol == "shared_pool" || *pol == "global_pool")) {
+                reject(op, "host code cannot construct a GPU-space SoA resource");
+              }
+            }
+          }
+        }
+        // Further verified by verifyGPUContextHierarchyAndLoans below.
+      } else if (!isa<func::FuncOp, func::ReturnOp, memref::AllocaOp,
+                      memref::AllocOp, memref::DeallocOp, memref::SubViewOp>(op) &&
           op->getName().getDialectNamespace() != "arith" && op->getName().getDialectNamespace() != "cf" &&
           op->getName().getDialectNamespace() != "scf" && op->getName().getDialectNamespace() != "affine")
         reject(op, "operation is outside the host executable profile");
@@ -226,16 +330,63 @@ LogicalResult verifyHostContexts(ModuleOp module) {
 
 FailureOr<std::vector<HostABI>> lowerHostExecution(ModuleOp module) {
   if (failed(verifyHostContexts(module))) return failure();
-  bool hasUnloweredAsyncOrResource = false;
+  bool hasUnloweredAsync = false;
+  bool hasHostResources = false;
   module.walk([&](Operation *op) {
-    if (isa<AsyncCopyOp, AsyncWaitOp, TransitionOp, ResourceOp>(op)) {
-      op->emitError("host executable lowering requires async/resource physical specialization");
-      hasUnloweredAsyncOrResource = true;
+    if (isa<AsyncCopyOp, AsyncWaitOp>(op)) {
+      op->emitError("host executable lowering requires async physical specialization");
+      hasUnloweredAsync = true;
+    }
+    if (isa<ResourceOp, ResourcePoolOp, TransitionOp, StateConstructOp,
+            StateExtractOp, StateUpdateOp, ResourceDropOp>(op)) {
+      hasHostResources = true;
     }
   });
-  if (hasUnloweredAsyncOrResource) return failure();
+  if (hasUnloweredAsync) return failure();
+  if (hasHostResources) {
+    // Reject any GPU-space resource pool/policy referenced inside a host module.
+    bool crossSpace = false;
+    module.walk([&](ResourcePoolOp p) {
+      if (p.getAddressSpace() != 0) {
+        p.emitOpError("host executable lowering cannot materialize GPU-space resource pool");
+        crossSpace = true;
+      }
+    });
+    if (crossSpace) return failure();
+    if (!module->hasAttr("metreon.soa_layouts")) {
+      if (failed(lowerMetreonResourcesToMemRefSoA(module))) return failure();
+    }
+    if (failed(lowerMetreonTransitionsAndAccumulatorsToSCF(module)))
+      return failure();
+    // Verify post-lowering host memory space invariants (no GPU memref access).
+    bool gpuMemOnHost = false;
+    module.walk([&](Operation *op) {
+      if (isa<memref::LoadOp, memref::StoreOp>(op)) {
+        Value m = isa<memref::LoadOp>(op) ? cast<memref::LoadOp>(op).getMemref()
+                                          : cast<memref::StoreOp>(op).getMemref();
+        if (auto mt = dyn_cast<MemRefType>(m.getType());
+            mt && mt.getMemorySpace()) {
+          if (auto ia = dyn_cast<IntegerAttr>(mt.getMemorySpace());
+              !ia || ia.getInt() != 0) {
+            op->emitOpError("host code cannot dereference a non-host SoA bank");
+            gpuMemOnHost = true;
+          }
+        }
+      }
+    });
+    if (gpuMemOnHost) return failure();
+    // Hoist any lowered `func.func` out of `@__metreon_resource_bodies` to
+    // top-level `module` before LLVM lowering.
+    SmallVector<ModuleOp> nestedMods(module.getOps<ModuleOp>());
+    for (ModuleOp nested : nestedMods) {
+      SmallVector<func::FuncOp> fns(nested.getOps<func::FuncOp>());
+      for (func::FuncOp fn : fns) fn->moveBefore(module.getBody()->getTerminator());
+      if (nested.getBody()->empty()) nested.erase();
+    }
+  }
   auto *context = module.getContext();
   context->getOrLoadDialect<LLVM::LLVMDialect>();
+  context->getOrLoadDialect<scf::SCFDialect>();
   std::vector<HostABI> abi;
   RewritePatternSet host(context);
   host.add<HostConversion>(context, module, abi);
@@ -244,13 +395,21 @@ FailureOr<std::vector<HostABI>> lowerHostExecution(ModuleOp module) {
   semantic.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
   if (failed(applyFullConversion(module, semantic, std::move(host)))) return failure();
   SmallVector<Operation *> declarations;
-  for (auto &op : module.getBody()->getOperations()) if (isa<ContextOp, KernelOp>(op)) declarations.push_back(&op);
+  for (auto &op : module.getBody()->getOperations())
+    if (isa<ContextOp, KernelOp, ProcedureOp, ResourceOp, ResourcePoolOp,
+            ProtocolOp, PipelineOp>(op))
+      declarations.push_back(&op);
   for (auto *op : declarations) op->erase();
   module.walk([](Operation *op) {
     SmallVector<StringAttr> names;
     for (auto attr : op->getAttrs()) if (attr.getName().strref().starts_with("metreon.")) names.push_back(attr.getName());
     for (auto name : names) op->removeAttr(name);
   });
+  PassManager scfToCF(context);
+  scfToCF.addPass(memref::createExpandStridedMetadataPass());
+  scfToCF.addPass(createLowerAffinePass());
+  scfToCF.addPass(createConvertSCFToCFPass());
+  if (failed(scfToCF.run(module))) return failure();
   LowerToLLVMOptions options(context);
   options.overrideIndexBitwidth(64);
   LLVMTypeConverter converter(context, options);

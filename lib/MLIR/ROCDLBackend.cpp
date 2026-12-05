@@ -16,6 +16,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/Verifier.h"
@@ -167,6 +168,7 @@ FailureOr<OwningOpRef<ModuleOp>> lowerDeviceToROCDL(ModuleOp module) {
 
   OwningOpRef<ModuleOp> working(module.clone());
   PassManager lowerStructured(context);
+  lowerStructured.addPass(memref::createExpandStridedMetadataPass());
   lowerStructured.addPass(createLowerAffinePass());
   lowerStructured.addPass(createConvertSCFToCFPass());
   if (failed(lowerStructured.run(*working))) return failure();
@@ -189,6 +191,16 @@ FailureOr<OwningOpRef<ModuleOp>> lowerDeviceToROCDL(ModuleOp module) {
     if (!type.getMemorySpace()) {
       local.getResult().setType(MemRefType::get(type.getShape(), type.getElementType(), type.getLayout(),
           IntegerAttr::get(IntegerType::get(context, 64), 5)));
+    }
+  });
+  // Propagate AMD private address space 5 through any derived views/casts of
+  // promoted allocas (Stage 3A `local_slot` banks already carry AS-5).
+  working->walk([&](memref::SubViewOp sv) {
+    auto srcSpace = dyn_cast_or_null<IntegerAttr>(sv.getSourceType().getMemorySpace());
+    auto resTy = sv.getType();
+    if (srcSpace && srcSpace.getInt() == 5 && !resTy.getMemorySpace()) {
+      sv.getResult().setType(MemRefType::get(resTy.getShape(), resTy.getElementType(),
+                                             resTy.getLayout(), srcSpace));
     }
   });
   options.overrideIndexBitwidth(64);
@@ -233,6 +245,21 @@ FailureOr<OwningOpRef<ModuleOp>> lowerDeviceToROCDL(ModuleOp module) {
       function->setAttr("rocdl.flat_work_group_size", StringAttr::get(context, "1,1024"));
   });
   if (failed(specializeROCDLRingAndAsyncAdapters(*output))) return failure();
+  // Specialize Stage 3B `device`/`cluster` accumulator `memref.atomic_rmw` ->
+  // `llvm.atomicrmw` operations with explicit AMDGPU syncscopes (`agent` for
+  // global AS-1 SoA banks, `workgroup` for LDS AS-3 banks) so ROCDL avoids
+  // unnecessarily heavy system-wide atomic scopes.
+  output->walk([&](LLVM::AtomicRMWOp rmw) {
+    if (rmw.getSyncscope() && !rmw.getSyncscope()->empty()) return;
+    auto ptrTy = dyn_cast<LLVM::LLVMPointerType>(rmw.getPtr().getType());
+    if (!ptrTy) return;
+    const unsigned as = ptrTy.getAddressSpace();
+    if (as == 3) {
+      rmw.setSyncscopeAttr(StringAttr::get(context, "workgroup"));
+    } else if (as == 1) {
+      rmw.setSyncscopeAttr(StringAttr::get(context, "agent"));
+    }
+  });
   (*output)->setAttr("llvm.target_triple", StringAttr::get(context, "amdgcn-amd-amdhsa"));
   if (failed(verify(*output))) return failure();
   return output;

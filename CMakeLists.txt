@@ -168,6 +168,16 @@ if(METREON_ENABLE_MLIR)
         MLIRFuncDialect MLIRArithDialect MLIRMemRefDialect)
     metreon_enable_warnings(metreon_resource_dialect_lowering)
     add_dependencies(metreon_mlir metreon_resource_dialect_lowering)
+    add_library(metreon_resource_soa_lowering lib/MLIR/ResourceSoALowering.cpp)
+    target_link_libraries(metreon_resource_soa_lowering PUBLIC metreon_resource_dialect_lowering
+        MLIRGPUDialect MLIRPass MLIRTransforms)
+    metreon_enable_warnings(metreon_resource_soa_lowering)
+    add_dependencies(metreon_mlir metreon_resource_soa_lowering)
+    add_library(metreon_resource_scf_lowering lib/MLIR/ResourceToSCFLowering.cpp)
+    target_link_libraries(metreon_resource_scf_lowering PUBLIC metreon_resource_soa_lowering
+        MLIRSCFDialect)
+    metreon_enable_warnings(metreon_resource_scf_lowering)
+    add_dependencies(metreon_mlir metreon_resource_scf_lowering)
     add_library(metreon_scalar_lowering lib/MLIR/ScalarLowering.cpp)
     target_link_libraries(metreon_scalar_lowering PUBLIC metreon_mlir_import
         MLIRFuncDialect MLIRArithDialect MLIRControlFlowDialect MLIRMemRefDialect)
@@ -186,8 +196,8 @@ if(METREON_ENABLE_MLIR)
     add_dependencies(metreon_mlir metreon_gpu_lowering)
     add_library(metreon_device_execution lib/MLIR/DeviceExecution.cpp lib/MLIR/NVVMBackend.cpp lib/MLIR/ROCDLBackend.cpp)
     target_include_directories(metreon_device_execution PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/include)
-    target_link_libraries(metreon_device_execution PUBLIC metreon_gpu_lowering
-        MLIRAffineToStandard MLIRSCFToControlFlow MLIRUBToLLVM
+    target_link_libraries(metreon_device_execution PUBLIC metreon_gpu_lowering metreon_resource_scf_lowering
+        MLIRAffineToStandard MLIRSCFToControlFlow MLIRUBToLLVM MLIRMemRefTransforms
         MLIRGPUToNVVMTransforms MLIRFuncToLLVM MLIRArithToLLVM MLIRControlFlowToLLVM MLIRMemRefToLLVM
         MLIRNVVMToLLVMIRTranslation MLIRLLVMToLLVMIRTranslation MLIRBuiltinToLLVMIRTranslation MLIRTargetLLVMIRExport
         MLIRGPUToROCDLTransforms MLIRROCDLToLLVMIRTranslation LLVM)
@@ -356,6 +366,18 @@ if(BUILD_TESTING)
         target_link_libraries(metreon_mlir_resource_dialect_tests PRIVATE metreon_resource_dialect_lowering)
         metreon_enable_warnings(metreon_mlir_resource_dialect_tests)
         add_test(NAME metreon.mlir.resource_dialect_lowering COMMAND metreon_mlir_resource_dialect_tests)
+        add_executable(metreon_mlir_resource_soa_tests tests/MLIRResourceSoALoweringTests.cpp)
+        target_link_libraries(metreon_mlir_resource_soa_tests PRIVATE metreon_resource_soa_lowering MLIRParser)
+        metreon_enable_warnings(metreon_mlir_resource_soa_tests)
+        add_test(NAME metreon.mlir.resource_soa_lowering COMMAND metreon_mlir_resource_soa_tests)
+        add_executable(metreon_mlir_resource_scf_tests tests/MLIRResourceToSCFLoweringTests.cpp)
+        target_link_libraries(metreon_mlir_resource_scf_tests PRIVATE metreon_resource_scf_lowering MLIRParser)
+        metreon_enable_warnings(metreon_mlir_resource_scf_tests)
+        add_test(NAME metreon.mlir.resource_scf_lowering COMMAND metreon_mlir_resource_scf_tests)
+        add_executable(metreon_gpu_resource_execution_tests tests/GPUResourceExecutionTests.cpp)
+        target_link_libraries(metreon_gpu_resource_execution_tests PRIVATE metreon_aot MLIRParser)
+        metreon_enable_warnings(metreon_gpu_resource_execution_tests)
+        add_test(NAME metreon.gpu.resource_execution COMMAND metreon_gpu_resource_execution_tests)
         set(metreon_mlir_cli_options -DMLIR_ENABLED=ON -DINSPECTOR=$<TARGET_FILE:metreon-opt>)
     endif()
     add_test(NAME metreon.mlir.cli COMMAND ${CMAKE_COMMAND}

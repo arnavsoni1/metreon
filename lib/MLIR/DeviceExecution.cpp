@@ -3,6 +3,8 @@
 #include "ScalarLowering.h"
 #include "metreon/MLIR/Dialect.h"
 #include "metreon/MLIR/GPUVerification.h"
+#include "metreon/MLIR/ResourceDialectLowering.h"
+#include "metreon/MLIR/ResourceLowering.h"
 #include "metreon/Verification/GPUOwnershipAndLoans.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -41,10 +43,10 @@ DictionaryAttr application(OpBuilder &builder, const ast::TypeReference &type) {
 
 void graphContextChecks(const graphir::Module &source,
                         ArrayRef<const graphir::CallableGraph *> graphs) {
-  if (!source.resourceGraphs().empty() || !source.stageGraphs().empty() ||
-      !source.protocolGraphs().empty() || !source.pipelineGraphs().empty())
+  if (!source.stageGraphs().empty() || !source.protocolGraphs().empty() ||
+      !source.pipelineGraphs().empty())
     throw std::runtime_error(
-        "device execution profile does not implement resource/protocol/pipeline execution");
+        "device execution profile requires pipeline import for protocol/pipeline execution");
   std::map<std::string, const graphir::CallableGraph *> procedures;
   for (const auto &graph : source.procedureGraphs())
     procedures.emplace(graph.name(), &graph);
@@ -146,6 +148,8 @@ void graphContextChecks(const graphir::Module &source,
               if (target && !effective)
                 throw std::runtime_error(
                     "device call is missing nominal execution context");
+            } else if (kind == "transition") {
+              // Verified by GPU ownership/loan & Stage 3A/3B lowering passes.
             } else
               throw std::runtime_error(
                   "device execution does not implement this call kind");
@@ -281,8 +285,12 @@ struct CallableConversion : OpConversionPattern<Contract> {
   LogicalResult matchAndRewrite(Contract op, typename Contract::Adaptor,
                                 ConversionPatternRewriter &rewriter) const override {
     auto targetModule = destination;
-    auto body = cast<func::FuncOp>(
+    if (!op.getBodyRefAttr())
+      return rewriter.notifyMatchFailure(op, "device contract missing live body_ref");
+    auto body = dyn_cast_or_null<func::FuncOp>(
         SymbolTable::lookupNearestSymbolFrom(op, op.getBodyRefAttr()));
+    if (!body)
+      return rewriter.notifyMatchFailure(op, "device contract body_ref does not resolve");
     rewriter.setInsertionPoint(targetModule.getBody()->getTerminator());
     if constexpr (std::is_same_v<Contract, KernelOp>) {
       auto kernel = rewriter.template create<gpu::GPUFuncOp>(
@@ -1333,18 +1341,31 @@ LogicalResult lowerVerifiedPipelinesToGPU(ModuleOp module,
                           sb.create<arith::ConstantIndexOp>(stLoc, qr.capacity);
 
                       if (kind == "channel_send") {
-                        Value payload =
-                            (opnds && !opnds.empty() &&
-                             ssaValues.contains(
-                                 cast<IntegerAttr>(opnds[0]).getInt()) &&
-                             ssaValues
-                                 .at(cast<IntegerAttr>(opnds[0]).getInt())
-                                 .getType()
-                                 .isF32())
-                                ? getOpnd(0)
-                                : sb.create<arith::ConstantOp>(
-                                        stLoc, f32Ty, sb.getF32FloatAttr(0.0f))
-                                      .getResult();
+                        Value payload;
+                        if (opnds && !opnds.empty() &&
+                            ssaValues.contains(
+                                cast<IntegerAttr>(opnds[0]).getInt())) {
+                          Value raw = getOpnd(0);
+                          if (raw.getType().isF32()) {
+                            payload = raw;
+                          } else if (raw.getType().isIndex()) {
+                            // Zero-copy resource slot handle handoff:
+                            // serialize `slot_idx : index` as `i32` bits in the
+                            // ring data word without copying the tile buffer.
+                            Value asI32 = sb.create<arith::IndexCastUIOp>(
+                                stLoc, i32Ty, raw);
+                            payload =
+                                sb.create<arith::BitcastOp>(stLoc, f32Ty, asI32);
+                          } else if (raw.getType().isInteger(32)) {
+                            payload =
+                                sb.create<arith::BitcastOp>(stLoc, f32Ty, raw);
+                          }
+                        }
+                        if (!payload) {
+                          payload = sb.create<arith::ConstantOp>(
+                                          stLoc, f32Ty, sb.getF32FloatAttr(0.0f))
+                                        .getResult();
+                        }
                         auto sendIf =
                             sb.create<scf::IfOp>(stLoc, isLeader, false);
                         OpBuilder lb(ctx);
@@ -1464,8 +1485,22 @@ LogicalResult lowerVerifiedPipelinesToGPU(ModuleOp module,
                         auto bcast = sb.create<gpu::ShuffleOp>(
                             stLoc, f32Ty, sb.getI1Type(), recvIf.getResult(0),
                             zeroLane, width32, gpu::ShuffleMode::IDX);
-                        if (opTypeNames[oid] == "f32")
+                        if (opTypeNames[oid] == "f32") {
                           ssaValues[oid] = bcast.getShuffleResult();
+                        } else if (opTypeNames[oid] == "index" ||
+                                   opTypeNames[oid].find("::") !=
+                                       std::string::npos) {
+                          // Zero-copy resource slot handle receive: unpack the
+                          // transmitted `slot_idx` token back into `index`.
+                          Value asI32 = sb.create<arith::BitcastOp>(
+                              stLoc, i32Ty, bcast.getShuffleResult());
+                          ssaValues[oid] = sb.create<arith::IndexCastUIOp>(
+                              stLoc, idxTy, asI32);
+                        } else if (opTypeNames[oid] == "i32" ||
+                                   opTypeNames[oid] == "u32") {
+                          ssaValues[oid] = sb.create<arith::BitcastOp>(
+                              stLoc, i32Ty, bcast.getShuffleResult());
+                        }
                       }
                     } else if (kind == "progress_marker") {
                       // Provenance-verified in GPU-4; zero runtime instructions.
@@ -1573,6 +1608,179 @@ LogicalResult lowerVerifiedPipelinesToGPU(ModuleOp module,
   return success();
 }
 
+bool callableUsesResourceOps(const graphir::CallableGraph &cg) {
+  bool uses = false;
+  graphir::walkCallableOperations(cg.body(), [&](const auto &op) {
+    switch (op.kind) {
+    case Kind::ResourceConstruct:
+    case Kind::ResourceFieldRead:
+    case Kind::ResourceFieldWrite:
+    case Kind::ResourceDrop:
+    case Kind::AccumulatorInit:
+    case Kind::AccumulatorUpdate:
+    case Kind::AccumulatorFinalize:
+      uses = true;
+      break;
+    case Kind::Call:
+      if (auto it = op.attributes.find("callee_kind");
+          it != op.attributes.end() && it->second == "transition") {
+        uses = true;
+      }
+      break;
+    default:
+      break;
+    }
+  });
+  return uses;
+}
+
+// Computes device-reachable procedure names starting from all kernels and
+// pipeline stages (or all non-Host procedures when no kernels/pipelines exist).
+std::set<std::string> computeReachableDeviceProcedures(
+    const graphir::Module &source) {
+  std::map<std::string, const graphir::CallableGraph *> procByName;
+  for (const auto &p : source.procedureGraphs())
+    procByName.emplace(p.name(), &p);
+
+  std::set<std::string> reachable;
+  SmallVector<const graphir::CallableGraph *> worklist;
+  for (const auto &k : source.kernelGraphs()) worklist.push_back(&k);
+  for (const auto &s : source.stageGraphs()) worklist.push_back(&s);
+  if (worklist.empty()) {
+    for (const auto &p : source.procedureGraphs()) {
+      if (p.attributes().at("execution_domain") != "Host") {
+        reachable.insert(p.name());
+        worklist.push_back(&p);
+      }
+    }
+  }
+  for (std::size_t i = 0; i < worklist.size(); ++i) {
+    graphir::walkCallableOperations(worklist[i]->body(), [&](const auto &op) {
+      if (op.kind != Kind::Call) return;
+      auto it = op.attributes.find("callee_kind");
+      if (it == op.attributes.end() || it->second != "procedure") return;
+      if (auto pIt = procByName.find(op.name);
+          pIt != procByName.end() && reachable.insert(op.name).second) {
+        worklist.push_back(pIt->second);
+      }
+    });
+  }
+  return reachable;
+}
+
+// Prepares an `importGraphIR` device module for Stage 3A/3B & GPU execution:
+//  1. Prunes `Host` procedures and device-unreachable procedures so purely
+//     declarative typestate helpers don't stall live device codegen.
+//  2. Materializes Stage 1 `metreon` resource bodies for any reachable device
+//     callable that uses resource/accumulator/transition operations.
+//  3. Materializes live scalar CFG bodies (`body_ref`) for standalone `KernelOp`
+//     and reachable scalar `ProcedureOp` contracts (e.g. kernels coexisting
+//     with a `pipeline` in one `.mtr` file).
+LogicalResult materializeStandaloneDeviceBodiesAndPruneHost(
+    const graphir::Module &source, ModuleOp module) {
+  MLIRContext *ctx = module.getContext();
+  const std::set<std::string> reachableProcs =
+      computeReachableDeviceProcedures(source);
+
+  // 1. Prune Host and device-unreachable `ProcedureOp` contracts first so
+  //    `materializeMetreonResourceBodies` only materializes reachable bodies.
+  SmallVector<ProcedureOp> pruneProcs;
+  for (ProcedureOp proc : module.getOps<ProcedureOp>()) {
+    auto dom = proc->getAttrOfType<StringAttr>("execution_domain");
+    if ((dom && dom.getValue() == "Host") ||
+        !reachableProcs.contains(proc.getSymName().str())) {
+      pruneProcs.push_back(proc);
+    }
+  }
+  for (ProcedureOp proc : pruneProcs) proc.erase();
+
+  // 2. Materialize Stage 1 resource/accumulator/transition bodies for any
+  //    remaining reachable kernel/procedure/stage that uses resource ops.
+  if (failed(materializeMetreonResourceBodies(source, module)))
+    return failure();
+
+  // 3. Collect remaining standalone `KernelOp` and reachable `ProcedureOp`
+  //    contracts that still need live scalar `func.func` bodies.
+  std::map<std::string, const graphir::CallableGraph *> graphByName;
+  for (const auto &k : source.kernelGraphs()) graphByName.emplace(k.name(), &k);
+  for (const auto &p : source.procedureGraphs())
+    if (reachableProcs.contains(p.name())) graphByName.emplace(p.name(), &p);
+
+  SmallVector<const graphir::CallableGraph *> scalarGraphs;
+  SmallVector<Operation *> scalarContracts;
+  for (Operation &op : module.getBody()->getOperations()) {
+    if (!isa<KernelOp, ProcedureOp>(op)) continue;
+    if (op.hasAttr("body_ref")) continue;
+    const std::string sym = cast<StringAttr>(op.getAttr("sym_name")).str();
+    auto it = graphByName.find(sym);
+    if (it == graphByName.end()) continue;
+    if (callableUsesResourceOps(*it->second)) continue;
+    scalarGraphs.push_back(it->second);
+    scalarContracts.push_back(&op);
+  }
+
+  if (!scalarGraphs.empty()) {
+    auto bodies = detail::lowerScalarCFG(source, scalarGraphs, *ctx, 64, true);
+    if (failed(bodies)) return failure();
+    // Erase duplicate `ContextOp`s inside `bodies` so all `DeviceIntrinsicOp`s
+    // resolve directly to `module`'s top-level `ContextOp` symbols.
+    SmallVector<ContextOp> dupContexts((*bodies)->getOps<ContextOp>());
+    for (ContextOp c : dupContexts) c.erase();
+
+    OpBuilder b(ctx);
+    std::string containerName = "__metreon_bodies";
+    for (unsigned suffix = 0;
+         SymbolTable::lookupSymbolIn(module, containerName); ++suffix) {
+      containerName = "__metreon_bodies_" + std::to_string(suffix);
+    }
+    (**bodies)->setAttr(SymbolTable::getSymbolAttrName(),
+                        b.getStringAttr(containerName));
+    (**bodies)->setAttr("metreon.ordinary_lowering",
+                        b.getStringAttr("primary_with_context_intrinsics"));
+    module.getBody()->push_back(bodies->release().getOperation());
+
+    for (auto [graph, contract] : llvm::zip(scalarGraphs, scalarContracts)) {
+      auto fn = cast<func::FuncOp>(SymbolTable::lookupSymbolIn(
+          module, SymbolRefAttr::get(
+                      ctx, containerName,
+                      {FlatSymbolRefAttr::get(ctx, graph->name())})));
+      SmallVector<Attribute> params, results;
+      unsigned runtime = 0;
+      for (const auto &parameter : graph->parameters()) {
+        if (parameter.context) continue;
+        const auto st = Syntax::valueType(parameter.type);
+        params.push_back(b.getDictionaryAttr(
+            {b.getNamedAttr("name", b.getStringAttr(parameter.name)),
+             b.getNamedAttr("type",
+                            TypeAttr::get(fn.getArgumentTypes()[runtime++])),
+             b.getNamedAttr("ownership", b.getStringAttr("none")),
+             b.getNamedAttr("source_type", application(b, st.reference))}));
+      }
+      if (fn.getNumResults()) {
+        results.push_back(b.getDictionaryAttr(
+            {b.getNamedAttr("name", b.getStringAttr("")),
+             b.getNamedAttr("type", TypeAttr::get(fn.getResultTypes()[0])),
+             b.getNamedAttr("ownership", b.getStringAttr("none")),
+             b.getNamedAttr(
+                 "source_type",
+                 application(b, Syntax::valueType(
+                                    graph->attributes().at("return_type"))
+                                    .reference))}));
+      }
+      contract->setAttr("function_type", TypeAttr::get(fn.getFunctionType()));
+      contract->setAttr("parameter_attrs", b.getArrayAttr(params));
+      contract->setAttr("result_attrs", b.getArrayAttr(results));
+      contract->setAttr("deferred_body", b.getArrayAttr({}));
+      contract->setAttr("deferred_cfg", b.getArrayAttr({}));
+      contract->setAttr(
+          "body_ref",
+          SymbolRefAttr::get(ctx, containerName,
+                             {FlatSymbolRefAttr::get(ctx, graph->name())}));
+    }
+  }
+  return success();
+}
+
 } // namespace
 
 FailureOr<OwningOpRef<ModuleOp>>
@@ -1596,6 +1804,23 @@ importDeviceExecution(const graphir::Module &source, MLIRContext &context) {
             graphs.push_back(&procedure);
       });
     graphContextChecks(source, graphs);
+
+    const bool hasLiveResourceCallables = llvm::any_of(
+        graphs, [](const graphir::CallableGraph *g) {
+          return callableUsesResourceOps(*g);
+        });
+    if (hasLiveResourceCallables) {
+      auto semantic = importGraphIR(source, context);
+      if (failed(semantic)) return failure();
+      if (failed(materializeStandaloneDeviceBodiesAndPruneHost(source,
+                                                               **semantic))) {
+        return failure();
+      }
+      if (failed(verify(**semantic)) || failed(verifyDeviceContexts(**semantic)))
+        return failure();
+      return semantic;
+    }
+
     auto bodies = detail::lowerScalarCFG(source, graphs, context, 64, true);
     if (failed(bodies)) return failure();
     auto semantic = OwningOpRef<ModuleOp>(ModuleOp::create((*bodies)->getLoc()));
@@ -1696,16 +1921,8 @@ importGPUPipelineExecution(const graphir::Module &source, MLIRContext &context) 
   }
   auto imported = importGraphIR(source, context);
   if (failed(imported)) return failure();
-  // Strip host-side `ProcedureOp` declarations (such as `main`) when importing
-  // the device pipeline slice from a combined host+device AoT module.
-  SmallVector<ProcedureOp> hostProcs;
-  for (ProcedureOp proc : (**imported).getOps<ProcedureOp>()) {
-    if (auto dom = proc->getAttrOfType<StringAttr>("execution_domain");
-        dom && dom.getValue() == "Host") {
-      hostProcs.push_back(proc);
-    }
-  }
-  for (ProcedureOp proc : hostProcs) proc.erase();
+  if (failed(materializeStandaloneDeviceBodiesAndPruneHost(source, **imported)))
+    return failure();
   if (failed(verifyDeviceContexts(**imported))) return failure();
   return imported;
 }
@@ -1900,8 +2117,11 @@ LogicalResult verifyDeviceContexts(ModuleOp module) {
                         : kind == "grid_barrier" ? "gpu_grid_sync"
                                                  : "";
         require(resolveContext(op, intrinsic.getContextAttr()), req);
-      } else if (isa<AsyncCopyOp, AsyncWaitOp, TransitionOp>(op)) {
-        // Verified in detail by verifyGPUContextHierarchyAndLoans below.
+      } else if (isa<AsyncCopyOp, AsyncWaitOp, TransitionOp, StateConstructOp,
+                     StateExtractOp, StateUpdateOp, ResourceDropOp,
+                     AccumulatorInitOp, AccumulatorUpdateOp,
+                     AccumulatorFinalizeOp>(op)) {
+        // Verified in detail by verifyGPUContextHierarchyAndLoans and Stage 3A/3B.
       } else if (auto call = dyn_cast<func::CallOp>(op)) {
         auto target = contracts.find(call.getCallee().str());
         if (target == contracts.end() || !isa<ProcedureOp>(target->second)) {
@@ -1922,7 +2142,8 @@ LogicalResult verifyDeviceContexts(ModuleOp module) {
             !deviceSpan(load.getMemRefType())) {
           auto space =
               dyn_cast_or_null<IntegerAttr>(load.getMemRefType().getMemorySpace());
-          if (!space || space.getInt() != 3)
+          if (!space || (space.getInt() != 1 && space.getInt() != 3 &&
+                         space.getInt() != 5))
             reject(op,
                    "device memory access requires an f32 global or shared span");
         }
@@ -1934,15 +2155,18 @@ LogicalResult verifyDeviceContexts(ModuleOp module) {
             !deviceSpan(store.getMemRefType())) {
           auto space =
               dyn_cast_or_null<IntegerAttr>(store.getMemRefType().getMemorySpace());
-          if (!space || space.getInt() != 3)
+          if (!space || (space.getInt() != 1 && space.getInt() != 3 &&
+                         space.getInt() != 5))
             reject(op,
                    "device memory access requires an f32 global or shared span");
         }
         if (store.getMemRefType().getMemorySpace() ||
             !isa_and_nonnull<memref::AllocaOp>(store.getMemref().getDefiningOp()))
           require(ambient, "gpu_store");
-      } else if (isa<memref::GetGlobalOp, memref::DimOp>(op)) {
-        // Allowed for workgroup shared buffers and dynamic span extents.
+      } else if (isa<memref::GetGlobalOp, memref::DimOp, memref::SubViewOp,
+                     memref::AtomicRMWOp>(op)) {
+        // Allowed for workgroup shared/SoA buffers, dynamic span extents, and
+        // device-scoped accumulator reductions.
       } else if (isa<affine::AffineLoadOp>(op)) {
         require(ambient, "gpu_load");
       } else if (isa<affine::AffineStoreOp>(op)) {
@@ -1978,17 +2202,84 @@ LogicalResult verifyDeviceContexts(ModuleOp module) {
 
 LogicalResult lowerMetreonDeviceToGPU(ModuleOp module) {
   // Recheck live MLIR contracts, scope hierarchy, path-sensitive ownership
-  // typestates, async generation loans, and bounded-queue pipeline protocols.
+  // typestates, async generation loans, and bounded-queue pipeline protocols
+  // BEFORE any resource erasure or physical SoA specialization.
   if (failed(verifyDeviceContexts(module))) return failure();
 
-  bool hasUnloweredResource = false;
+  // Stage 3A + Stage 3B: lower verified Metreon resources, pools, states,
+  // transitions, and multi-scope accumulators into coalesced MemRef SoA banks
+  // and structured `scf`/`arith`/`memref`/`gpu` operations. Purely declarative
+  // `metreon.resource` ops with zero pools and zero live uses in executable
+  // bodies are erased after verification; any live resource with incomplete
+  // physical layout or signature-only transitions fails closed in Stage 3A/3B.
+  std::set<std::string> liveResources;
+  bool hasLiveResourceOps = false;
   module.walk([&](Operation *op) {
-    if (isa<TransitionOp, ResourceOp>(op)) {
-      op->emitError("device executable lowering requires resource physical specialization");
-      hasUnloweredResource = true;
+    if (auto pool = dyn_cast<ResourcePoolOp>(op)) {
+      liveResources.insert(pool.getResource().getRootReference().str());
+      hasLiveResourceOps = true;
+    } else if (isa<TransitionOp, StateConstructOp, StateExtractOp,
+                   StateUpdateOp, ResourceDropOp, AccumulatorInitOp,
+                   AccumulatorUpdateOp, AccumulatorFinalizeOp>(op)) {
+      hasLiveResourceOps = true;
+      auto recordType = [&](Type t) {
+        if (auto rt = dyn_cast<ResourceType>(t))
+          liveResources.insert(rt.getState().getRootReference().str());
+      };
+      for (Type t : op->getOperandTypes()) recordType(t);
+      for (Type t : op->getResultTypes()) recordType(t);
+    } else if (auto fn = dyn_cast<func::FuncOp>(op)) {
+      for (Type t : fn.getFunctionType().getInputs()) {
+        if (auto rt = dyn_cast<ResourceType>(t)) {
+          liveResources.insert(rt.getState().getRootReference().str());
+          hasLiveResourceOps = true;
+        }
+      }
+      for (Type t : fn.getFunctionType().getResults()) {
+        if (auto rt = dyn_cast<ResourceType>(t)) {
+          liveResources.insert(rt.getState().getRootReference().str());
+          hasLiveResourceOps = true;
+        }
+      }
     }
   });
-  if (hasUnloweredResource) return failure();
+
+  // Erase purely-declarative, unreferenced `metreon.resource` declarations
+  // (already verified by `sema::validateResources` and `verifyDeviceContexts`)
+  // before Stage 3A derives physical SoA banks for live resources.
+  SmallVector<ResourceOp> deadDeclarativeResources;
+  for (ResourceOp r : module.getOps<ResourceOp>()) {
+    if (!liveResources.contains(r.getSymName().str()))
+      deadDeclarativeResources.push_back(r);
+  }
+  for (ResourceOp r : deadDeclarativeResources) r.erase();
+
+  if (hasLiveResourceOps) {
+    if (!module->hasAttr("metreon.soa_layouts")) {
+      if (failed(lowerMetreonResourcesToMemRefSoA(module))) return failure();
+    }
+    if (failed(lowerMetreonTransitionsAndAccumulatorsToSCF(module)))
+      return failure();
+
+    // Sync `KernelOp`/`ProcedureOp` contract signatures with any Stage 3A
+    // handle expansions performed on their live `body_ref` functions, and erase
+    // purely-declarative `metreon.resource` declarations once all live bodies
+    // have been lowered cleanly.
+    for (Operation &op : module.getBody()->getOperations()) {
+      if (!isa<KernelOp, ProcedureOp>(op)) continue;
+      if (auto ref = op.getAttrOfType<SymbolRefAttr>("body_ref")) {
+        if (auto body = dyn_cast_or_null<func::FuncOp>(
+                SymbolTable::lookupNearestSymbolFrom(&op, ref))) {
+          op.setAttr("function_type", TypeAttr::get(body.getFunctionType()));
+        }
+      }
+    }
+    SmallVector<ResourceOp> residualResources(module.getOps<ResourceOp>());
+    for (ResourceOp r : residualResources) r.erase();
+    SmallVector<ResourcePoolOp> residualPools;
+    module.walk([&](ResourcePoolOp p) { residualPools.push_back(p); });
+    for (ResourcePoolOp p : residualPools) p.erase();
+  }
 
   auto *context = module.getContext();
   context->getOrLoadDialect<arith::ArithDialect>();
@@ -2007,17 +2298,22 @@ LogicalResult lowerMetreonDeviceToGPU(ModuleOp module) {
     name = "__metreon_device_" + std::to_string(suffix);
   auto device = builder.create<gpu::GPUModuleOp>(module.getLoc(), name);
 
-  // Move any module-scope or `__metreon_bodies`-scope workgroup shared
-  // `memref.global`s (space 3) into `device` so `memref.get_global` resolves
-  // inside `gpu.module` once `CallableConversion` moves device bodies.
+  // Move any module-scope or nested-container workgroup shared `memref.global`s
+  // (space 3) into `device` (deduplicating mirrored symbols from Stage 3B) so
+  // `memref.get_global` resolves inside `gpu.module`.
+  auto hoistGlobalIntoDevice = [&](memref::GlobalOp glob) {
+    if (SymbolTable::lookupSymbolIn(device, glob.getSymName())) {
+      glob.erase();
+    } else {
+      glob->moveBefore(device.getBody()->getTerminator());
+    }
+  };
   SmallVector<memref::GlobalOp> topGlobals(module.getOps<memref::GlobalOp>());
   for (auto nested : module.getOps<ModuleOp>()) {
     for (memref::GlobalOp g : nested.getOps<memref::GlobalOp>())
       topGlobals.push_back(g);
   }
-  for (memref::GlobalOp glob : topGlobals) {
-    glob->moveBefore(device.getBody()->getTerminator());
-  }
+  for (memref::GlobalOp glob : topGlobals) hoistGlobalIntoDevice(glob);
 
   if (failed(materializeAsyncCopyAndWaitOps(module, device))) return failure();
   if (failed(lowerVerifiedPipelinesToGPU(module, device))) return failure();
@@ -2037,11 +2333,10 @@ LogicalResult lowerMetreonDeviceToGPU(ModuleOp module) {
     if (nested.getBody()->empty()) {
       empty.push_back(nested);
     } else {
-      // Move any remaining workgroup globals inside `__metreon_bodies` into `device`.
+      // Move any remaining workgroup globals inside nested containers into `device`.
       SmallVector<memref::GlobalOp> nestedGlobs(
           nested.getOps<memref::GlobalOp>());
-      for (memref::GlobalOp g : nestedGlobs)
-        g->moveBefore(device.getBody()->getTerminator());
+      for (memref::GlobalOp g : nestedGlobs) hoistGlobalIntoDevice(g);
       if (nested.getBody()->empty()) empty.push_back(nested);
     }
   }

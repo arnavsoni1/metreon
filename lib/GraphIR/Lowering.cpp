@@ -780,11 +780,7 @@ void lowerEntryStates(const ast::Module &source, Module &module,
 
 Module lowerModule(const ast::Module &sourceModule, std::string sourceName, bool contextOnly) {
   sema::validateContexts(sourceModule);
-  if (contextOnly && !sourceModule.resources.empty())
-    throw DiagnosticError({"sema.context_only_profile", "context-only device execution supports contexts, kernels, procedures, protocols and GPU pipelines; resource execution is deferred", {}});
-  if (!contextOnly) {
-    sema::validateResources(sourceModule);
-  }
+  sema::validateResources(sourceModule);
   sema::validateCompositions(sourceModule);
   const auto callableAnalysis = sema::validateCallables(sourceModule, contextOnly);
 

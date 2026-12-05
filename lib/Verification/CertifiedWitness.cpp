@@ -23,7 +23,9 @@ std::string scopeAtom(std::string_view typeName) {
   if (typeName == "Gpu::Loop") return "GpuLoop";
   if (typeName.starts_with("Host::")) return "Host";
   if (typeName == "Gpu::Grid") return "GpuGrid";
-  if (typeName == "Gpu::Block") return "GpuBlock";
+  if (typeName == "Gpu::Block" ||
+      typeName.starts_with("Gpu::PersistentWorker"))
+    return "GpuBlock";
   if (typeName == "Gpu::Warp") return "GpuWarp";
   if (typeName == "Gpu::Thread") return "GpuThread";
   return "GpuThread";

@@ -12,9 +12,12 @@
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Transforms/Passes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/Verifier.h"
@@ -171,7 +174,44 @@ FailureOr<OwningOpRef<ModuleOp>> lowerDeviceToNVVM(ModuleOp module) {
   context->getOrLoadDialect<ub::UBDialect>();
 
   OwningOpRef<ModuleOp> working(module.clone());
+  // NVPTX `alloca` resides in default local address space 0 (unlike AMDGPU
+  // private address space 5). Normalize AS-5 thread-private SoA allocas and
+  // their uses to default AS-0 before MemRef-to-LLVM lowering.
+  auto stripAS5 = [](Type t) -> Type {
+    auto mt = dyn_cast<MemRefType>(t);
+    if (!mt) return t;
+    auto sp = dyn_cast_or_null<IntegerAttr>(mt.getMemorySpace());
+    if (!sp || sp.getInt() != 5) return t;
+    return MemRefType::get(mt.getShape(), mt.getElementType(), mt.getLayout(),
+                           Attribute{});
+  };
+  working->walk([&](Operation *op) {
+    for (OpResult r : op->getResults()) {
+      Type nt = stripAS5(r.getType());
+      if (nt != r.getType()) r.setType(nt);
+    }
+    for (Region &reg : op->getRegions()) {
+      for (Block &blk : reg) {
+        for (BlockArgument arg : blk.getArguments()) {
+          Type nt = stripAS5(arg.getType());
+          if (nt != arg.getType()) arg.setType(nt);
+        }
+      }
+    }
+    if (auto fn = dyn_cast<func::FuncOp>(op)) {
+      SmallVector<Type> ins, outs;
+      for (Type t : fn.getFunctionType().getInputs()) ins.push_back(stripAS5(t));
+      for (Type t : fn.getFunctionType().getResults()) outs.push_back(stripAS5(t));
+      fn.setType(FunctionType::get(context, ins, outs));
+    } else if (auto gfn = dyn_cast<gpu::GPUFuncOp>(op)) {
+      SmallVector<Type> ins, outs;
+      for (Type t : gfn.getFunctionType().getInputs()) ins.push_back(stripAS5(t));
+      for (Type t : gfn.getFunctionType().getResults()) outs.push_back(stripAS5(t));
+      gfn.setType(FunctionType::get(context, ins, outs));
+    }
+  });
   PassManager lowerStructured(context);
+  lowerStructured.addPass(memref::createExpandStridedMetadataPass());
   lowerStructured.addPass(createLowerAffinePass());
   lowerStructured.addPass(createConvertSCFToCFPass());
   if (failed(lowerStructured.run(*working))) return failure();

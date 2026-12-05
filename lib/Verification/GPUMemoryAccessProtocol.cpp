@@ -639,17 +639,21 @@ checkPairConflict(const ProjectedAccess &a1, const ProjectedAccess &a2,
   const SymbolicVar laneVar{SymbolicVarKind::LaneId, ""};
   const SymbolicVar bidVar{SymbolicVarKind::BlockIdX, ""};
 
-  // Single-thread or single-warp guard exclusions.
+  // Single-thread, single-warp, or single-lane guard exclusions.
+  const bool singleWarp =
+      (b1[warpVar].lo == b1[warpVar].hi) && (b2[warpVar].lo == b2[warpVar].hi) &&
+      (b1[warpVar].lo == b2[warpVar].lo);
+  const bool singleLane =
+      (b1[laneVar].lo == b1[laneVar].hi) && (b2[laneVar].lo == b2[laneVar].hi) &&
+      (b1[laneVar].lo == b2[laneVar].lo);
   const bool singleTid =
-      (b1[tidVar].lo == b1[tidVar].hi) && (b2[tidVar].lo == b2[tidVar].hi) &&
-      (b1[tidVar].lo == b2[tidVar].lo);
+      ((b1[tidVar].lo == b1[tidVar].hi) && (b2[tidVar].lo == b2[tidVar].hi) &&
+       (b1[tidVar].lo == b2[tidVar].lo)) ||
+      (singleWarp && singleLane);
   const bool singleBid =
       !allowDiffBlocks ||
       ((b1[bidVar].lo == b1[bidVar].hi) && (b2[bidVar].lo == b2[bidVar].hi) &&
        (b1[bidVar].lo == b2[bidVar].lo));
-  const bool singleWarp =
-      (b1[warpVar].lo == b1[warpVar].hi) && (b2[warpVar].lo == b2[warpVar].hi) &&
-      (b1[warpVar].lo == b2[warpVar].lo);
   if (singleTid && singleBid) return std::nullopt;
 
   if (sameSubgroupOrdered && singleBid && singleWarp) {
@@ -740,6 +744,14 @@ checkPairConflict(const ProjectedAccess &a1, const ProjectedAccess &a2,
     if (singleBid && singleWarp && constDiff == 0 && t1Terms.size() == 1 &&
         t2Terms.size() == 1 && t1Terms.contains(laneVar) &&
         t2Terms.contains(laneVar) && t1Terms[laneVar] == -t2Terms[laneVar]) {
+      return std::nullopt;
+    }
+
+    // Pattern A3 (Per-warp leader write, e.g. `lane_id == 0` writing `scratch[warp_id]`):
+    // `c * warp_id + uniform` with `singleLane` is injective across distinct threads.
+    if (singleBid && singleLane && constDiff == 0 && t1Terms.size() == 1 &&
+        t2Terms.size() == 1 && t1Terms.contains(warpVar) &&
+        t2Terms.contains(warpVar) && t1Terms[warpVar] == -t2Terms[warpVar]) {
       return std::nullopt;
     }
 
