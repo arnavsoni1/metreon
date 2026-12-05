@@ -15,6 +15,13 @@ bool isHoistableContextAction(CallableOperationKind kind) noexcept {
   case CallableOperationKind::ProgressMarker:
   case CallableOperationKind::AsyncIssue:
   case CallableOperationKind::AsyncWait:
+  case CallableOperationKind::ResourceConstruct:
+  case CallableOperationKind::ResourceFieldRead:
+  case CallableOperationKind::ResourceFieldWrite:
+  case CallableOperationKind::ResourceDrop:
+  case CallableOperationKind::AccumulatorInit:
+  case CallableOperationKind::AccumulatorUpdate:
+  case CallableOperationKind::AccumulatorFinalize:
     return true;
   default:
     return false;

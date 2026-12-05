@@ -163,6 +163,11 @@ if(METREON_ENABLE_MLIR)
     target_link_libraries(metreon_mlir_import PUBLIC metreon_frontend metreon_dialect)
     metreon_enable_warnings(metreon_mlir_import)
     add_dependencies(metreon_mlir metreon_mlir_import)
+    add_library(metreon_resource_dialect_lowering lib/MLIR/ResourceDialectLowering.cpp)
+    target_link_libraries(metreon_resource_dialect_lowering PUBLIC metreon_mlir_import
+        MLIRFuncDialect MLIRArithDialect MLIRMemRefDialect)
+    metreon_enable_warnings(metreon_resource_dialect_lowering)
+    add_dependencies(metreon_mlir metreon_resource_dialect_lowering)
     add_library(metreon_scalar_lowering lib/MLIR/ScalarLowering.cpp)
     target_link_libraries(metreon_scalar_lowering PUBLIC metreon_mlir_import
         MLIRFuncDialect MLIRArithDialect MLIRControlFlowDialect MLIRMemRefDialect)
@@ -347,6 +352,10 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/optimizations.mtr
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/loops_and_conditionals.mtr
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/protocols_and_pipelines.mtr)
+        add_executable(metreon_mlir_resource_dialect_tests tests/MLIRResourceDialectLoweringTests.cpp)
+        target_link_libraries(metreon_mlir_resource_dialect_tests PRIVATE metreon_resource_dialect_lowering)
+        metreon_enable_warnings(metreon_mlir_resource_dialect_tests)
+        add_test(NAME metreon.mlir.resource_dialect_lowering COMMAND metreon_mlir_resource_dialect_tests)
         set(metreon_mlir_cli_options -DMLIR_ENABLED=ON -DINSPECTOR=$<TARGET_FILE:metreon-opt>)
     endif()
     add_test(NAME metreon.mlir.cli COMMAND ${CMAKE_COMMAND}

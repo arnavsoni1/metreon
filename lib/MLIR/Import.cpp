@@ -260,6 +260,12 @@ class Importer {
     }
     for (const auto &protocol : source.protocolGraphs()) reserve(protocol.name);
     for (const auto &pipeline : source.pipelineGraphs()) reserve(pipeline.name);
+    for (const auto &pool : source.resourcePools()) {
+      if (pool.ownerPipeline.empty())
+        reserve(pool.name);
+      else
+        reserve(pool.ownerPipeline + "::" + pool.name, pool.ownerPipeline);
+    }
     const auto callable = [&](const auto &graph, const std::string &owner, const std::string &kind) {
       reserve(graph.name(), owner);
       if (!callables.emplace(graph.name(), &graph).second) fail("duplicate callable");
@@ -373,23 +379,49 @@ class Importer {
         while (!node->members.empty()) node = &node->members.front();
         entries.push_back(FlatSymbolRefAttr::get(&context, node->name));
       }
-      create("resource", graph.name(), {named("generic_parameters", genericParameters(params)),
-          named("entry_states", array(entries))}, true);
+      SmallVector<NamedAttribute> resAttrs{
+          named("generic_parameters", genericParameters(params)),
+          named("entry_states", array(entries))};
+      if (auto policy = graph.attributes().find("soa_policy");
+          policy != graph.attributes().end()) {
+        resAttrs.push_back(named("soa_policy", str(policy->second)));
+      }
+      create("resource", graph.name(), resAttrs, true);
       std::function<void(const graphir::ResourceStateNode &)> state = [&](const auto &node) {
         if (!node.members.empty()) { for (const auto &member : node.members) state(member); return; }
         current = node.location;
         SmallVector<Attribute> fields;
         const auto fieldCount = count(node.attributes, "field_count");
-        if (node.attributes.size() != 1 + 2 * fieldCount + node.attributes.count("accumulator"))
+        const std::size_t expectedAttrs =
+            1 + 2 * fieldCount + node.attributes.count("accumulator") +
+            node.attributes.count("accumulator_op") +
+            node.attributes.count("lifecycle");
+        if (node.attributes.size() != expectedAttrs)
           fail("unknown resource-state attribute or inconsistent field count");
+        if (node.attributes.contains("accumulator_op") &&
+            !node.attributes.contains("accumulator"))
+          fail("accumulator_op requires an accumulator scope declaration");
         for (std::size_t index = 0; index < fieldCount; ++index) {
           const auto prefix = "field." + std::to_string(index) + ".";
           fields.push_back(parameter(required(node.attributes, prefix + "name"),
               Syntax::valueType(required(node.attributes, prefix + "type")), graph.name()));
         }
-        SmallVector<NamedAttribute> attrs{named("fields", array(fields)), named("lifecycle", str("unspecified"))};
-        if (auto found = node.attributes.find("accumulator"); found != node.attributes.end())
-          attrs.push_back(named("accumulator_scope", application(Syntax::type(found->second))));
+        const std::string lifecycle =
+            node.attributes.contains("lifecycle")
+                ? node.attributes.at("lifecycle")
+                : "unspecified";
+        SmallVector<NamedAttribute> attrs{named("fields", array(fields)),
+                                          named("lifecycle", str(lifecycle))};
+        if (auto found = node.attributes.find("accumulator"); found != node.attributes.end()) {
+          auto scopeDict = application(Syntax::type(found->second));
+          if (auto opIt = node.attributes.find("accumulator_op");
+              opIt != node.attributes.end()) {
+            SmallVector<NamedAttribute> extended(scopeDict.getValue());
+            extended.push_back(named("op", str(opIt->second)));
+            scopeDict = dict(extended);
+          }
+          attrs.push_back(named("accumulator_scope", scopeDict));
+        }
         create("state", graph.name() + "::" + node.name, attrs, false, graph.name());
       };
       for (const auto &node : graph.states()) state(node);
@@ -455,7 +487,7 @@ class Importer {
         const auto resultType = valueType(targetType, graph.name());
         const auto awaitText = required(attrs, "await");
         if (awaitText != "true" && awaitText != "false") fail("invalid await flag");
-        auto *declaration = create("transition_decl", graph.name() + "::" + name, {
+        SmallVector<NamedAttribute> transAttrs{
             named("source_state", FlatSymbolRefAttr::get(&context, sourceName)),
             named("target_state", FlatSymbolRefAttr::get(&context, targetName)),
             named("function_type", TypeAttr::get(builder.getFunctionType(inputs, {resultType}))),
@@ -463,7 +495,24 @@ class Importer {
             named("result_attrs", array({parameter("", targetType, graph.name())})),
             named("generic_parameters", genericParameters(Syntax::generics(required(attrs, "generic_parameters")))),
             named("context_requirements", array(contextRequirements)), named("effects", effects(required(attrs, "effects"))),
-            named("is_await", builder.getBoolAttr(awaitText == "true"))}, false, graph.name());
+            named("is_await", builder.getBoolAttr(awaitText == "true"))};
+        SmallVector<NamedAttribute> implFields, compFields;
+        for (const auto &[k, v] : attrs) {
+          if (k.starts_with("implementation.")) {
+            implFields.push_back(named(k.substr(15), str(v)));
+          } else if (k.starts_with("completion.")) {
+            compFields.push_back(named(k.substr(11), str(v)));
+          }
+        }
+        if (!implFields.empty() && !edge.body.empty()) {
+          fail("transition cannot specify both an implementation binding and an inline body");
+        }
+        if (!implFields.empty())
+          transAttrs.push_back(named("implementation", dict(implFields)));
+        if (!compFields.empty())
+          transAttrs.push_back(named("completion", dict(compFields)));
+        auto *declaration = create("transition_decl", graph.name() + "::" + name,
+                                   transAttrs, false, graph.name());
         if (auto condition = attrs.find("await_condition"); condition != attrs.end())
           declaration->setAttr("metreon.source_await_condition", str(condition->second));
         localContextParameters.clear();
@@ -556,6 +605,25 @@ class Importer {
             named("receiver", str(required(message.attributes, "receiver"))),
             named("payload", array(fields))})), named("records", records({message}))}, false, definition.name);
       }
+    }
+  }
+
+  void importResourcePools() {
+    for (const auto &pool : source.resourcePools()) {
+      current = pool.location;
+      if (!resources.contains(pool.resourceName))
+        fail("resource pool refers to unknown resource `" + pool.resourceName + "`");
+      SmallVector<NamedAttribute> attrs{
+          named("resource", reference(pool.resourceName)),
+          named("address_space", integer(static_cast<std::size_t>(pool.addressSpace)))};
+      if (pool.capacity)
+        attrs.push_back(named("capacity", builder.getI64IntegerAttr(*pool.capacity)));
+      if (pool.tileExtent)
+        attrs.push_back(named("tile_extent", builder.getI64IntegerAttr(*pool.tileExtent)));
+      const std::string fullName =
+          pool.ownerPipeline.empty() ? pool.name
+                                     : (pool.ownerPipeline + "::" + pool.name);
+      create("resource_pool", fullName, attrs, false, pool.ownerPipeline);
     }
   }
 
@@ -906,6 +974,7 @@ public:
       }
       importResources();
       importCompositions();
+      importResourcePools();
       for (const auto &graph : source.procedureGraphs()) importCallable(graph, "procedure");
       for (const auto &graph : source.kernelGraphs()) importCallable(graph, "kernel");
       for (const auto &graph : source.stageGraphs()) importCallable(graph, "stage");

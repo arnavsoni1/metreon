@@ -241,6 +241,13 @@ private:
       case CallableOperationKind::ChannelSend: case CallableOperationKind::ChannelReceive:
       case CallableOperationKind::ProgressMarker:
       case CallableOperationKind::AsyncIssue: case CallableOperationKind::AsyncWait:
+      case CallableOperationKind::ResourceConstruct:
+      case CallableOperationKind::ResourceFieldRead:
+      case CallableOperationKind::ResourceFieldWrite:
+      case CallableOperationKind::ResourceDrop:
+      case CallableOperationKind::AccumulatorInit:
+      case CallableOperationKind::AccumulatorUpdate:
+      case CallableOperationKind::AccumulatorFinalize:
         graph_.blocks[*current].operations.push_back(operation.id);
         break;
       }

@@ -41,6 +41,13 @@ const char *callableOperationKindName(CallableOperationKind kind) {
   case CallableOperationKind::ProgressMarker: return "progress_marker";
   case CallableOperationKind::AsyncIssue: return "async_issue";
   case CallableOperationKind::AsyncWait: return "async_wait";
+  case CallableOperationKind::ResourceConstruct: return "state_construct";
+  case CallableOperationKind::ResourceFieldRead: return "state_extract";
+  case CallableOperationKind::ResourceFieldWrite: return "state_update";
+  case CallableOperationKind::ResourceDrop: return "resource_drop";
+  case CallableOperationKind::AccumulatorInit: return "accumulator_init";
+  case CallableOperationKind::AccumulatorUpdate: return "accumulator_update";
+  case CallableOperationKind::AccumulatorFinalize: return "accumulator_finalize";
   }
   throw std::logic_error("unknown callable operation kind");
 }
@@ -231,6 +238,7 @@ Module::Module(Module &&other) noexcept
       contexts_(std::move(other.contexts_)), nodes_(std::move(other.nodes_)),
       edges_(std::move(other.edges_)),
       resourceGraphs_(std::move(other.resourceGraphs_)),
+      resourcePools_(std::move(other.resourcePools_)),
       resourceContextTemplates_(
           std::move(other.resourceContextTemplates_)),
       kernelGraphs_(std::move(other.kernelGraphs_)),
@@ -245,6 +253,7 @@ Module::Module(Module &&other) noexcept
   other.nodes_.clear();
   other.edges_.clear();
   other.resourceGraphs_.clear();
+  other.resourcePools_.clear();
   other.resourceContextTemplates_.clear();
   other.kernelGraphs_.clear();
   other.procedureGraphs_.clear();
@@ -266,6 +275,7 @@ Module &Module::operator=(Module &&other) noexcept {
   nodes_ = std::move(other.nodes_);
   edges_ = std::move(other.edges_);
   resourceGraphs_ = std::move(other.resourceGraphs_);
+  resourcePools_ = std::move(other.resourcePools_);
   resourceContextTemplates_ = std::move(other.resourceContextTemplates_);
   kernelGraphs_ = std::move(other.kernelGraphs_);
   procedureGraphs_ = std::move(other.procedureGraphs_);
@@ -278,6 +288,7 @@ Module &Module::operator=(Module &&other) noexcept {
   other.nodes_.clear();
   other.edges_.clear();
   other.resourceGraphs_.clear();
+  other.resourcePools_.clear();
   other.resourceContextTemplates_.clear();
   other.kernelGraphs_.clear();
   other.procedureGraphs_.clear();
@@ -430,6 +441,11 @@ ResourceGraph &Module::addResourceGraph(
   resourceGraphs_.emplace_back(std::move(name), std::move(attributes),
                                location);
   return resourceGraphs_.back();
+}
+
+ResourcePoolDefinition &Module::addResourcePool(ResourcePoolDefinition pool) {
+  resourcePools_.push_back(std::move(pool));
+  return resourcePools_.back();
 }
 
 ResourceContextTemplate &Module::addResourceContextTemplate(

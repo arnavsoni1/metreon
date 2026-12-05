@@ -150,10 +150,72 @@ struct ResourceMemberReference {
   ResourceNodeId member = 0;
 };
 
+using CallableValueId = std::size_t;
+
+enum class CallableOperationKind {
+  Literal, Variable, Call, Block, Return, ContextRegion,
+  Unary, Binary, Load, Assign, If, Loop, For, While, Until, Break, Continue,
+  IteratorInit, IteratorHasNext, IteratorValue, IteratorAdvance,
+  ChannelSend, ChannelReceive, Offer, FairChoice, ProgressMarker,
+  AsyncIssue, AsyncWait,
+  ResourceConstruct, ResourceFieldRead, ResourceFieldWrite, ResourceDrop,
+  AccumulatorInit, AccumulatorUpdate, AccumulatorFinalize
+};
+
+struct CallableOperation {
+  CallableValueId id = 0;
+  CallableOperationKind kind = CallableOperationKind::Variable;
+  std::string name;
+  std::map<std::string, std::string> attributes;
+  std::vector<CallableValueId> operands;
+  std::vector<CallableOperation> body;
+  ContextMetadataRef context;
+  SourceLocation location;
+  // Structured source control flow is projected into the existing callable CFG.
+  // Loop authority is metadata independent of the operation's execution context.
+  std::vector<CallableOperation> condition{}, alternative{}, initialization{}, step{}, offerBranches{};
+  ContextMetadataRef loopContext{};
+};
+
+const char *callableOperationKindName(CallableOperationKind kind);
+bool isBehavioralOrAsyncOperation(CallableOperationKind kind) noexcept;
+void walkCallableOperations(const std::vector<CallableOperation> &body,
+    const std::function<void(const CallableOperation &)> &visit);
+void walkCallableOperationsWithContext(
+    const std::vector<CallableOperation> &body,
+    ContextMetadataRef inheritedRegionContext,
+    const std::function<void(const CallableOperation &,
+                             const ContextMetadataRef &)> &visit);
+bool hasStructuredControlFlow(const std::vector<CallableOperation> &body);
+
+struct CallableParameter {
+  // Context parameters have metadata identity, never a runtime value ID.
+  std::optional<CallableValueId> id;
+  std::string name;
+  std::string type;
+  ContextMetadataRef context;
+  SourceLocation location;
+};
+
 struct ResourceTransitionEdge {
   ResourceNodeId source = 0;
   ResourceNodeId target = 0;
   std::map<std::string, std::string> attributes;
+  SourceLocation location;
+  // Optional lowered inline GraphIR transition body (mutually exclusive with
+  // an `implementation.kind` binding attribute).
+  std::vector<CallableParameter> bodyParameters{};
+  std::vector<CallableOperation> body{};
+};
+
+struct ResourcePoolDefinition {
+  std::string name;
+  // Empty for module-level pools; pipeline name for pipeline-scoped pools.
+  std::string ownerPipeline;
+  std::string resourceName;
+  std::int64_t addressSpace = 0;
+  std::optional<std::int64_t> capacity;
+  std::optional<std::int64_t> tileExtent;
   SourceLocation location;
 };
 
@@ -262,51 +324,6 @@ private:
   std::vector<ContextTemplateSpecialization> specializations_;
 };
 
-using CallableValueId = std::size_t;
-
-enum class CallableOperationKind {
-  Literal, Variable, Call, Block, Return, ContextRegion,
-  Unary, Binary, Load, Assign, If, Loop, For, While, Until, Break, Continue,
-  IteratorInit, IteratorHasNext, IteratorValue, IteratorAdvance,
-  ChannelSend, ChannelReceive, Offer, FairChoice, ProgressMarker,
-  AsyncIssue, AsyncWait
-};
-
-struct CallableOperation {
-  CallableValueId id = 0;
-  CallableOperationKind kind = CallableOperationKind::Variable;
-  std::string name;
-  std::map<std::string, std::string> attributes;
-  std::vector<CallableValueId> operands;
-  std::vector<CallableOperation> body;
-  ContextMetadataRef context;
-  SourceLocation location;
-  // Structured source control flow is projected into the existing callable CFG.
-  // Loop authority is metadata independent of the operation's execution context.
-  std::vector<CallableOperation> condition{}, alternative{}, initialization{}, step{}, offerBranches{};
-  ContextMetadataRef loopContext{};
-};
-
-const char *callableOperationKindName(CallableOperationKind kind);
-bool isBehavioralOrAsyncOperation(CallableOperationKind kind) noexcept;
-void walkCallableOperations(const std::vector<CallableOperation> &body,
-    const std::function<void(const CallableOperation &)> &visit);
-void walkCallableOperationsWithContext(
-    const std::vector<CallableOperation> &body,
-    ContextMetadataRef inheritedRegionContext,
-    const std::function<void(const CallableOperation &,
-                             const ContextMetadataRef &)> &visit);
-bool hasStructuredControlFlow(const std::vector<CallableOperation> &body);
-
-struct CallableParameter {
-  // Context parameters have metadata identity, never a runtime value ID.
-  std::optional<CallableValueId> id;
-  std::string name;
-  std::string type;
-  ContextMetadataRef context;
-  SourceLocation location;
-};
-
 class CallableGraph {
 public:
   CallableGraph(std::string name, SourceLocation location)
@@ -410,6 +427,7 @@ public:
   ResourceGraph &addResourceGraph(
       std::string name, std::map<std::string, std::string> attributes,
       SourceLocation location);
+  ResourcePoolDefinition &addResourcePool(ResourcePoolDefinition pool);
   ResourceContextTemplate &addResourceContextTemplate(
       std::string resourceName, std::string contextParameter,
       SourceLocation location);
@@ -442,6 +460,10 @@ public:
     return resourceGraphs_;
   }
   auto &resourceGraphs() noexcept { return resourceGraphs_; }
+  const std::vector<ResourcePoolDefinition> &resourcePools() const noexcept {
+    return resourcePools_;
+  }
+  auto &resourcePools() noexcept { return resourcePools_; }
   const std::vector<ResourceContextTemplate> &resourceContextTemplates()
       const noexcept {
     return resourceContextTemplates_;
@@ -475,6 +497,7 @@ private:
   std::vector<Node> nodes_;
   std::vector<Edge> edges_;
   std::vector<ResourceGraph> resourceGraphs_;
+  std::vector<ResourcePoolDefinition> resourcePools_;
   std::vector<ResourceContextTemplate> resourceContextTemplates_;
   std::vector<KernelGraph> kernelGraphs_;
   std::vector<ProcedureGraph> procedureGraphs_;
