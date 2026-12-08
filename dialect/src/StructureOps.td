@@ -19,7 +19,9 @@ class Metreon_CallableContract<string mnemonic> : Metreon_Op<mnemonic, [
       DictArrayAttr:$context_requirements, DictArrayAttr:$effects,
       OptionalAttr<SymbolRefAttr>:$context, StrAttr:$execution_domain,
       DictArrayAttr:$deferred_body, DictArrayAttr:$deferred_cfg,
-      OptionalAttr<SymbolRefAttr>:$body_ref);
+      OptionalAttr<SymbolRefAttr>:$body_ref,
+      OptionalAttr<DictArrayAttr>:$lifetime_requirements,
+      OptionalAttr<StrAttr>:$outlives);
   let hasVerifier = 1;
 }
 

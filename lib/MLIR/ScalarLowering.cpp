@@ -44,9 +44,55 @@ class ScalarCFGBuilder {
   Location location(SourceLocation loc) {
     return FileLineColLoc::get(&context, source.sourceName(), loc.line, loc.column);
   }
+  static bool isLifetimeBufferType(const ast::ValueType &type, bool hostExecution,
+                                   bool deviceExecution) {
+    const std::string name = type.reference.name.str();
+    if (type.reference.arguments.size() != 1 ||
+        type.reference.arguments[0].str() != "f32")
+      return false;
+    if (type.ownership == ast::OwnershipQualifier::Own) {
+      return hostExecution && (name == "gpu::buffer" || name == "host::buffer");
+    }
+    if (type.ownership == ast::OwnershipQualifier::View ||
+        type.ownership == ast::OwnershipQualifier::MutView) {
+      if ((deviceExecution || hostExecution) && name == "gpu::span") return true;
+      if (deviceExecution && name == "gpu::shared_span") return true;
+      if (hostExecution && name == "host::span") return true;
+    }
+    return false;
+  }
+
+  static bool compatibleSourceTypes(const std::string &actualStr,
+                                    const std::string &expectedStr) {
+    if (actualStr == expectedStr) return true;
+    const auto a = Syntax::valueType(actualStr);
+    const auto e = Syntax::valueType(expectedStr);
+    if (a.reference.str() != e.reference.str()) return false;
+    if ((a.ownership == ast::OwnershipQualifier::View ||
+         a.ownership == ast::OwnershipQualifier::MutView) &&
+        a.ownership == e.ownership)
+      return true;
+    if (a.ownership == ast::OwnershipQualifier::Own &&
+        e.ownership == ast::OwnershipQualifier::Own)
+      return true;
+    return false;
+  }
+
   Type scalar(const std::string &text, bool allowVoid = false) {
     auto type = Syntax::valueType(text);
     auto name = type.reference.name.str();
+    if (isLifetimeBufferType(type, hostExecution, deviceExecution)) {
+      if (name == "gpu::buffer" || name == "gpu::span")
+        return MemRefType::get({ShapedType::kDynamic}, builder.getF32Type(),
+                               MemRefLayoutAttrInterface{},
+                               builder.getI64IntegerAttr(1));
+      if (name == "gpu::shared_span")
+        return MemRefType::get({ShapedType::kDynamic}, builder.getF32Type(),
+                               MemRefLayoutAttrInterface{},
+                               builder.getI64IntegerAttr(3));
+      if (name == "host::buffer" || name == "host::span")
+        return MemRefType::get({ShapedType::kDynamic}, builder.getF32Type());
+    }
     if (type.ownership != ast::OwnershipQualifier::None)
       fail("scalar lowering does not erase ownership/resource obligations");
     if ((deviceExecution || hostExecution) && text == "gpu::span<f32>")
@@ -166,7 +212,9 @@ class ScalarCFGBuilder {
       const auto &graph = *graphPointer;
       current = graph.location();
       SmallVector<Type> parameters, results;
-      for (const auto &param : graph.parameters()) if (!param.context) parameters.push_back(scalar(param.type));
+      for (const auto &param : graph.parameters())
+        if (!param.context && !param.isLifetimeEvidence)
+          parameters.push_back(scalar(param.type));
       auto result = scalar(required(graph.attributes(), "return_type"), true);
       if (!isa<NoneType>(result)) results.push_back(result);
       builder.setInsertionPointToEnd(output->getBody());
@@ -195,7 +243,7 @@ class ScalarCFGBuilder {
     for (const auto &graph : source.kernelGraphs()) {
       SmallVector<Type> types;
       SmallVector<Attribute> parameters;
-      for (const auto &parameter : graph.parameters()) if (!parameter.context) {
+      for (const auto &parameter : graph.parameters()) if (!parameter.context && !parameter.isLifetimeEvidence) {
         auto type = scalar(parameter.type);
         types.push_back(type);
         parameters.push_back(builder.getDictionaryAttr({
@@ -343,11 +391,38 @@ class ScalarCFGBuilder {
     std::map<Id, graphir::ContextMetadataRef> inheritedContexts;
     std::map<Id, Value> values, locals;
     std::map<Id, std::string> types;
+    std::map<Id, int64_t> valueAllocId;
+    int64_t nextAllocId = 1;
+    SmallVector<Attribute> ownedParamAllocs;
     unsigned parameterIndex = 0;
     for (const auto &param : graph.parameters()) if (param.id) {
-      values.emplace(*param.id, entry->getArgument(parameterIndex++));
+      Value argVal = entry->getArgument(parameterIndex);
+      values.emplace(*param.id, argVal);
       types.emplace(*param.id, param.type);
+      if (hostExecution) {
+        auto parsedTy = Syntax::valueType(param.type);
+        if (parsedTy.ownership == ast::OwnershipQualifier::Own &&
+            (parsedTy.reference.name.str() == "gpu::buffer" ||
+             parsedTy.reference.name.str() == "host::buffer")) {
+          const int64_t aid = nextAllocId++;
+          valueAllocId.emplace(*param.id, aid);
+          SmallVector<NamedAttribute> d{
+              builder.getNamedAttr("alloc_id", builder.getI64IntegerAttr(aid)),
+              builder.getNamedAttr("arg_index", builder.getI64IntegerAttr(parameterIndex)),
+              builder.getNamedAttr("space", builder.getStringAttr(
+                  parsedTy.reference.name.str() == "gpu::buffer" ? "gpu" : "host"))};
+          if (parsedTy.lifetime)
+            d.push_back(builder.getNamedAttr("lifetime", builder.getStringAttr(*parsedTy.lifetime)));
+          ownedParamAllocs.push_back(builder.getDictionaryAttr(d));
+        }
+      }
+      ++parameterIndex;
     }
+    if (!ownedParamAllocs.empty()) {
+      function->setAttr("metreon.owned_param_allocs",
+                        builder.getArrayAttr(ownedParamAllocs));
+    }
+    SmallVector<Attribute> autoAwaitScopes;
     graphir::walkCallableOperationsWithContext(
         graph.body(), {},
         [&](const auto &op, const auto &effective) {
@@ -355,7 +430,24 @@ class ScalarCFGBuilder {
           inheritedContexts.emplace(op.id, effective);
           if (auto type = op.attributes.find("type"); type != op.attributes.end())
             types.emplace(op.id, type->second);
+          if (hostExecution && op.kind == graphir::CallableOperationKind::LifetimeScope) {
+            auto aa = op.attributes.find("auto_await");
+            if (aa != op.attributes.end() && aa->second == "true") {
+              auto ctxRef = op.context ? op.context : (effective ? effective : graph.context());
+              if (!ctxRef || !ctxRef->hasIdentifier())
+                fail("structured gpu::scope has no nominal host context");
+              auto lifeIt = op.attributes.find("lifetime");
+              const std::string life = lifeIt != op.attributes.end() ? lifeIt->second : op.name;
+              autoAwaitScopes.push_back(builder.getDictionaryAttr({
+                  builder.getNamedAttr("scope_id", builder.getI64IntegerAttr(static_cast<int64_t>(op.id))),
+                  builder.getNamedAttr("lifetime", builder.getStringAttr(life)),
+                  builder.getNamedAttr("context", FlatSymbolRefAttr::get(&context, ctxRef->identifier()))}));
+            }
+          }
         });
+    if (!autoAwaitScopes.empty()) {
+      function->setAttr("metreon.auto_await_scopes", builder.getArrayAttr(autoAwaitScopes));
+    }
     for (const auto &block : cfg.blocks) {
       sourceBlocks.emplace(block.id, &block);
       if (block.id != cfg.entry) {
@@ -414,11 +506,17 @@ class ScalarCFGBuilder {
           if (!op.operands.empty()) initial = operand(0);
           else if (required(op.attributes, "initialized") == "true")
             initial = constant(types.at(id), required(op.attributes, "initializer.kind"), required(op.attributes, "initializer.value"), loc);
-          if (initial && !op.operands.empty() && types.at(op.operands[0]) != types.at(id))
+          if (initial && !op.operands.empty() && !compatibleSourceTypes(types.at(op.operands[0]), types.at(id)))
             fail("GraphIR local initializer source types disagree");
           if (slot(op)) {
             if (initial) builder.create<memref::StoreOp>(loc, initial, locals.at(id), ValueRange{});
-          } else result = initial;
+          } else {
+            result = initial;
+            if (!op.operands.empty()) {
+              if (auto aIt = valueAllocId.find(op.operands[0]); aIt != valueAllocId.end())
+                valueAllocId[id] = aIt->second;
+            }
+          }
           break;
         }
         case graphir::CallableOperationKind::Load:
@@ -494,17 +592,116 @@ class ScalarCFGBuilder {
           const auto declaration = std::find_if(graphs.begin(), graphs.end(),
               [&](const auto *item) { return item->name() == op.name; });
           std::size_t runtimeIndex = 0;
-          for (const auto &param : (*declaration)->parameters()) if (!param.context) {
-            if (runtimeIndex >= op.operands.size() || types.at(op.operands[runtimeIndex++]) != param.type)
+          SmallVector<Attribute> movedAllocIds;
+          for (const auto &param : (*declaration)->parameters()) if (!param.context && !param.isLifetimeEvidence) {
+            if (runtimeIndex >= op.operands.size() || !compatibleSourceTypes(types.at(op.operands[runtimeIndex]), param.type))
               fail("GraphIR call argument source types disagree");
+            if (hostExecution && Syntax::valueType(param.type).ownership == ast::OwnershipQualifier::Own) {
+              if (auto aIt = valueAllocId.find(op.operands[runtimeIndex]); aIt != valueAllocId.end())
+                movedAllocIds.push_back(builder.getI64IntegerAttr(aIt->second));
+            }
+            ++runtimeIndex;
           }
-          if (runtimeIndex != arguments.size() || types.at(id) != required((*declaration)->attributes(), "return_type"))
+          if (runtimeIndex != arguments.size() || !compatibleSourceTypes(types.at(id), required((*declaration)->attributes(), "return_type")))
             fail("GraphIR call source signature mismatch");
           auto call = builder.create<func::CallOp>(loc, op.name, found->second.getResultTypes(), arguments);
           const auto callContext = op.context ? op.context : ((*declaration)->context() ? inherited : graphir::ContextMetadataRef{});
           if ((deviceExecution || hostExecution) && callContext)
             call->setAttr("metreon.context", FlatSymbolRefAttr::get(&context, callContext->identifier()));
-          if (call.getNumResults()) result = call.getResult(0);
+          if (!movedAllocIds.empty())
+            call->setAttr("metreon.moved_alloc_ids", builder.getArrayAttr(movedAllocIds));
+          if (call.getNumResults()) {
+            result = call.getResult(0);
+            if (hostExecution) {
+              auto resTy = Syntax::valueType(types.at(id));
+              if (resTy.ownership == ast::OwnershipQualifier::Own &&
+                  (resTy.reference.name.str() == "gpu::buffer" ||
+                   resTy.reference.name.str() == "host::buffer")) {
+                const int64_t aid = nextAllocId++;
+                valueAllocId[id] = aid;
+                call->setAttr("metreon.alloc_id", builder.getI64IntegerAttr(aid));
+                call->setAttr("metreon.alloc_space", builder.getStringAttr(
+                    resTy.reference.name.str() == "gpu::buffer" ? "gpu" : "host"));
+                if (resTy.lifetime)
+                  call->setAttr("metreon.lifetime", builder.getStringAttr(*resTy.lifetime));
+                const int64_t scopeId = block.scopes.empty() ? 0 : static_cast<int64_t>(block.scopes.back());
+                call->setAttr("metreon.scope_id", builder.getI64IntegerAttr(scopeId));
+              }
+            }
+          }
+          break;
+        }
+        case graphir::CallableOperationKind::Alloc: {
+          if (!hostExecution) fail("buffer alloc lowering requires host execution profile");
+          const auto inherited = inheritedContexts.at(id);
+          if (!inherited || !inherited->hasIdentifier()) fail("alloc has no nominal host context");
+          OperationState state(loc, HostIntrinsicOp::getOperationName());
+          state.addAttribute("kind", builder.getStringAttr(op.name));
+          state.addAttribute("context", FlatSymbolRefAttr::get(&context, inherited->identifier()));
+          for (std::size_t index = 0; index < op.operands.size(); ++index) state.addOperands(operand(index));
+          auto type = scalar(types.at(id));
+          state.addTypes(type);
+          auto *intrinsic = builder.create(state);
+          const int64_t aid = nextAllocId++;
+          valueAllocId[id] = aid;
+          intrinsic->setAttr("metreon.alloc_id", builder.getI64IntegerAttr(aid));
+          intrinsic->setAttr("metreon.alloc_space",
+                             builder.getStringAttr(op.name == "gpu::alloc" ? "gpu" : "host"));
+          if (auto lIt = op.attributes.find("lifetime"); lIt != op.attributes.end())
+            intrinsic->setAttr("metreon.lifetime", builder.getStringAttr(lIt->second));
+          const int64_t scopeId = block.scopes.empty() ? 0 : static_cast<int64_t>(block.scopes.back());
+          intrinsic->setAttr("metreon.scope_id", builder.getI64IntegerAttr(scopeId));
+          result = intrinsic->getResult(0);
+          break;
+        }
+        case graphir::CallableOperationKind::BorrowView: {
+          if (op.operands.size() != 1) fail("borrow_view requires one buffer operand");
+          result = operand(0);
+          if (auto aIt = valueAllocId.find(op.operands[0]); aIt != valueAllocId.end())
+            valueAllocId[id] = aIt->second;
+          break;
+        }
+        case graphir::CallableOperationKind::LoanAcquire: {
+          if (!hostExecution) fail("loan_acquire lowering requires host execution profile");
+          const auto inherited = inheritedContexts.at(id);
+          if (!inherited || !inherited->hasIdentifier()) fail("loan_acquire has no nominal host context");
+          OperationState state(loc, HostIntrinsicOp::getOperationName());
+          const StringRef launchPrefix = "gpu::launch::";
+          const bool isLaunch = StringRef(op.name).starts_with(launchPrefix);
+          StringRef intrinsicKind = op.name;
+          if (isLaunch) {
+            intrinsicKind = "gpu::launch";
+            state.addAttribute("callee", FlatSymbolRefAttr::get(&context, StringRef(op.name).drop_front(launchPrefix.size())));
+          } else if (op.name == "gpu::upload_async") {
+            intrinsicKind = "gpu::upload";
+          } else if (op.name == "gpu::download_async") {
+            intrinsicKind = "gpu::download";
+          }
+          state.addAttribute("kind", builder.getStringAttr(intrinsicKind));
+          state.addAttribute("context", FlatSymbolRefAttr::get(&context, inherited->identifier()));
+          SmallVector<Attribute> loanedIds;
+          for (std::size_t index = 0; index < op.operands.size(); ++index) {
+            state.addOperands(operand(index));
+            if (auto aIt = valueAllocId.find(op.operands[index]); aIt != valueAllocId.end())
+              loanedIds.push_back(builder.getI64IntegerAttr(aIt->second));
+          }
+          auto *intrinsic = builder.create(state);
+          if (auto lIt = op.attributes.find("loan_lifetime"); lIt != op.attributes.end())
+            intrinsic->setAttr("metreon.loan_acquire_lifetime", builder.getStringAttr(lIt->second));
+          if (!loanedIds.empty())
+            intrinsic->setAttr("metreon.loan_alloc_ids", builder.getArrayAttr(loanedIds));
+          break;
+        }
+        case graphir::CallableOperationKind::LoanRelease: {
+          if (!hostExecution) fail("loan_release lowering requires host execution profile");
+          const auto inherited = inheritedContexts.at(id);
+          if (!inherited || !inherited->hasIdentifier()) fail("loan_release has no nominal host context");
+          OperationState state(loc, HostIntrinsicOp::getOperationName());
+          state.addAttribute("kind", builder.getStringAttr("gpu::wait"));
+          state.addAttribute("context", FlatSymbolRefAttr::get(&context, inherited->identifier()));
+          auto *intrinsic = builder.create(state);
+          if (auto lIt = op.attributes.find("loan_lifetime"); lIt != op.attributes.end())
+            intrinsic->setAttr("metreon.loan_release_lifetime", builder.getStringAttr(lIt->second));
           break;
         }
         case graphir::CallableOperationKind::AsyncIssue: {
@@ -540,18 +737,36 @@ class ScalarCFGBuilder {
       const auto &term = block.terminator;
       current = term.location;
       auto loc = location(current);
-      if (term.kind == graphir::ControlFlowTerminatorKind::Branch)
-        builder.create<cf::BranchOp>(loc, blocks.at(term.successor.value()));
-      else if (term.kind == graphir::ControlFlowTerminatorKind::ConditionalBranch)
-        builder.create<cf::CondBranchOp>(loc, values.at(term.operands.at(0)),
+      Operation *termOp = nullptr;
+      if (term.kind == graphir::ControlFlowTerminatorKind::Branch) {
+        termOp = builder.create<cf::BranchOp>(loc, blocks.at(term.successor.value()));
+      } else if (term.kind == graphir::ControlFlowTerminatorKind::ConditionalBranch) {
+        termOp = builder.create<cf::CondBranchOp>(loc, values.at(term.operands.at(0)),
             blocks.at(term.successor.value()), ValueRange{}, blocks.at(term.falseSuccessor.value()), ValueRange{});
-      else {
+      } else {
         SmallVector<Value> results;
+        SmallVector<Attribute> movedOnReturn;
+        const auto retTypeStr = required(graph.attributes(), "return_type");
+        const bool retIsOwned =
+            Syntax::valueType(retTypeStr).ownership == ast::OwnershipQualifier::Own;
         for (auto id : term.operands) {
-          if (types.at(id) != required(graph.attributes(), "return_type")) fail("GraphIR return source types disagree");
+          if (!compatibleSourceTypes(types.at(id), retTypeStr))
+            fail("GraphIR return source types disagree");
+          if (hostExecution && retIsOwned) {
+            if (auto aIt = valueAllocId.find(id); aIt != valueAllocId.end())
+              movedOnReturn.push_back(builder.getI64IntegerAttr(aIt->second));
+          }
           results.push_back(values.at(id));
         }
-        builder.create<func::ReturnOp>(loc, results);
+        termOp = builder.create<func::ReturnOp>(loc, results);
+        if (!movedOnReturn.empty())
+          termOp->setAttr("metreon.moved_alloc_ids", builder.getArrayAttr(movedOnReturn));
+      }
+      if (hostExecution && termOp) {
+        SmallVector<Attribute> scopeAttrs;
+        for (auto sc : block.scopes)
+          scopeAttrs.push_back(builder.getI64IntegerAttr(static_cast<int64_t>(sc)));
+        termOp->setAttr("metreon.block_scopes", builder.getArrayAttr(scopeAttrs));
       }
     }
   }

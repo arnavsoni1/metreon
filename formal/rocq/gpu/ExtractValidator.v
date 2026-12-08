@@ -1,6 +1,7 @@
 (* Metreon Unified Certified GPU Witness Validator & OCaml Extraction *)
 From Coq Require Import Bool List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
 From Metreon.protocol Require Import BoundedQueueValidator.
+From Metreon.memory Require Import MemorySafetyValidator.
 From Metreon.gpu Require Import
   ContextTypestate
   SIMTUniformity
@@ -49,4 +50,8 @@ Extraction "validator_core.ml"
   check_access_protocol
   validate_certificate
   check_translation_witness
-  validate_full_gpu_witness.
+  validate_full_gpu_witness
+  check_memory_slabs
+  check_memory_slices
+  check_memory_cfg
+  check_memory_safety_witness.

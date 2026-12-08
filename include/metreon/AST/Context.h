@@ -93,17 +93,29 @@ struct ContextDeclaration {
 enum class OwnershipQualifier {
   None,
   Own,
+  View,
+  MutView,
 };
 
 struct ValueType {
   OwnershipQualifier ownership = OwnershipQualifier::None;
+  std::optional<std::string> lifetime;
   TypeReference reference;
   SourceLocation location;
 
   std::string str() const {
-    return ownership == OwnershipQualifier::Own
-               ? "own " + reference.str()
-               : reference.str();
+    const std::string life = lifetime ? "(@" + *lifetime + ")" : "";
+    switch (ownership) {
+    case OwnershipQualifier::None:
+      return reference.str();
+    case OwnershipQualifier::Own:
+      return "own" + life + " " + reference.str();
+    case OwnershipQualifier::View:
+      return "view" + life + " " + reference.str();
+    case OwnershipQualifier::MutView:
+      return "mut_view" + life + " " + reference.str();
+    }
+    return reference.str();
   }
 };
 
@@ -120,12 +132,13 @@ struct LiteralInitializer {
   SourceLocation location;
 };
 
-enum class ExpressionKind { Literal, Reference, ContextReference, Call, Unary, Binary, Range };
+enum class ExpressionKind { Literal, Reference, ContextReference, Call, Perform, Unary, Binary, Range };
 
 struct Expression {
   ExpressionKind kind = ExpressionKind::Literal;
   LiteralInitializer literal;
   QualifiedName name;
+  std::vector<TypeReference> typeArguments;
   std::vector<Expression> arguments;
   std::string op;
   SourceLocation location;
@@ -139,7 +152,14 @@ struct VariableDeclaration {
   SourceLocation location;
 };
 
-enum class StatementKind { Variable, Call, Block, Return, Assignment, If,
+struct HandlerBinding {
+  std::string effectAlias;
+  QualifiedName handlerName;
+  std::vector<Expression> arguments;
+  SourceLocation location;
+};
+
+enum class StatementKind { Variable, Call, Block, LifetimeScope, Handle, Return, Assignment, If,
                            Loop, For, While, Until, Break, Continue };
 
 struct Statement {
@@ -148,7 +168,11 @@ struct Statement {
   std::optional<Expression> expression;
   std::vector<Statement> statements;
   std::vector<Statement> alternative;
+  std::vector<HandlerBinding> handlerBindings;
   QualifiedName loopContext;
+  std::string lifetimeName;
+  bool autoAwait = false;
+  bool isReturnHandle = false;
   bool stopValue = true;
   SourceLocation location;
 };
@@ -176,11 +200,26 @@ struct TransitionParameter {
   std::string name;
   ValueType type;
   bool isContextEvidence = false;
+  bool isLifetimeEvidence = false;
+  SourceLocation location;
+
+  bool isCompileTimeEvidence() const noexcept {
+    return isContextEvidence || isLifetimeEvidence;
+  }
+
+  std::string str() const {
+    return std::string(isCompileTimeEvidence() ? "@" : "") + name + ": " +
+           type.str();
+  }
+};
+
+struct OutlivesClause {
+  std::string longer;
+  std::string shorter;
   SourceLocation location;
 
   std::string str() const {
-    return std::string(isContextEvidence ? "@" : "") + name + ": " +
-           type.str();
+    return "@" + longer + " outlives @" + shorter;
   }
 };
 
@@ -211,6 +250,7 @@ struct CallableDeclaration {
   ValueType resultType;
   std::vector<TypeReference> effects;
   std::vector<AllowsClause> allowsClauses;
+  std::vector<OutlivesClause> outlivesClauses;
   Statement body;
   SourceLocation location;
 };
@@ -225,6 +265,7 @@ struct ResourceTransitionDeclaration {
   TypeReference resultState;
   std::vector<TypeReference> effects;
   std::vector<AllowsClause> allowsClauses;
+  std::vector<OutlivesClause> outlivesClauses;
   bool isAwait = false;
   SourceLocation location;
 };
@@ -232,6 +273,7 @@ struct ResourceTransitionDeclaration {
 struct ResourceDeclaration {
   QualifiedName name;
   std::vector<ContextParameter> parameters;
+  std::vector<TransitionParameter> lifetimeParameters;
   std::vector<ResourceStateDeclaration> states;
   std::vector<ResourceAccumulatorDeclaration> accumulators;
   std::vector<ResourceTransitionDeclaration> transitions;
@@ -356,9 +398,54 @@ struct PipelineDeclaration {
   SourceLocation location;
 };
 
+struct EffectOperationDeclaration {
+  std::string name;
+  std::vector<ContextParameter> genericParameters;
+  std::vector<TransitionParameter> parameters;
+  ValueType resultType;
+  SourceLocation location;
+};
+
+struct EffectDeclaration {
+  QualifiedName name;
+  std::vector<ContextParameter> genericParameters;
+  std::vector<TransitionParameter> lifetimeParameters;
+  std::vector<EffectOperationDeclaration> operations;
+  SourceLocation location;
+};
+
+struct HandlerOpClause {
+  std::string name;
+  std::vector<ContextParameter> genericParameters;
+  std::vector<TransitionParameter> parameters;
+  Statement body;
+  SourceLocation location;
+};
+
+struct HandlerReturnClause {
+  std::string parameterName;
+  Statement body;
+  SourceLocation location;
+};
+
+struct HandlerDeclaration {
+  QualifiedName name;
+  std::vector<TransitionParameter> parameters;
+  TypeReference handledEffect;
+  std::vector<std::string> handledLifetimes;
+  std::vector<AllowsClause> allowsClauses;
+  std::vector<OutlivesClause> outlivesClauses;
+  std::vector<Statement> setupStatements;
+  std::vector<HandlerOpClause> opClauses;
+  std::optional<HandlerReturnClause> returnClause;
+  SourceLocation location;
+};
+
 struct Module {
   std::vector<ContextDeclaration> contexts;
   std::vector<ResourceDeclaration> resources;
+  std::vector<EffectDeclaration> effects;
+  std::vector<HandlerDeclaration> handlers;
   std::vector<KernelDeclaration> kernels;
   std::vector<ProcedureDeclaration> procedures;
   std::vector<ProtocolDeclaration> protocols;

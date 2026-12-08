@@ -1,0 +1,72 @@
+context Host::Process grants {
+    host_memory,
+    host_io,
+    gpu_alloc,
+    gpu_free,
+    gpu_copy,
+    gpu_await,
+    gpu_launch<gpu_thread>
+} host;
+
+context Host::Loop host_loop;
+
+context Gpu::Thread grants {
+    gpu_load,
+    gpu_store
+} gpu_thread;
+
+kernel vec_scale(
+    @cx: gpu_thread;
+    src: gpu::span<f32>,
+    dst: gpu::span<f32>,
+    n: index
+) !{gpu_load, gpu_store}
+where gpu_thread allows {gpu_load, gpu_store} {
+    index i = gpu::global_id(@cx);
+    if (i < n) {
+        f32 v = gpu::load(@cx; src, i);
+        gpu::store(@cx; dst, i, v * 2.0 + 1.0);
+    }
+    return;
+}
+
+procedure main(@cx: host) -> i32
+!{host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>}
+where host allows {host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>} {
+    const index n = 64;
+    lifetime @mem {
+        own(@mem) host::buffer<f32> h_in  = host::alloc(@cx, @mem; n);
+        own(@mem) host::buffer<f32> h_out = host::alloc(@cx, @mem; n);
+        own(@mem) gpu::buffer<f32>  d_in  = gpu::alloc(@cx, @mem; n);
+        own(@mem) gpu::buffer<f32>  d_out = gpu::alloc(@cx, @mem; n);
+
+        f32 cursor = 0.0;
+        for<@cx: host_loop> (index i) in 0..n {
+            host::store(@cx; mut_view(h_in), i, cursor);
+            cursor = cursor + 1.0;
+        }
+
+        gpu::scope(@cx) @upload {
+            gpu::upload_async(@cx, @upload; mut_view(d_in), view(h_in));
+        }
+
+        gpu::scope(@cx) @compute {
+            gpu::launch::vec_scale(@cx, @compute; 1, 64, view(d_in), mut_view(d_out), n);
+        }
+
+        gpu::scope(@cx) @download {
+            gpu::download_async(@cx, @download; view(d_out), mut_view(h_out));
+        }
+
+        f32 expected = 1.0;
+        for<@cx: host_loop> (index i) in 0..n {
+            f32 actual = host::load(@cx; view(h_out), i);
+            f32 diff = actual - expected;
+            if (diff < -0.001 || diff > 0.001) {
+                return 1; // Compiler auto-drops all 4 GPU/host buffers on early exit!
+            }
+            expected = expected + 2.0;
+        }
+    }
+    return 0;
+}

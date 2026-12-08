@@ -119,6 +119,27 @@ void validateContexts(const ast::Module &module) {
 }
 
 void validateResources(const ast::Module &module) {
+  std::unordered_set<std::string> secondClassCapabilities;
+  for (const ast::EffectDeclaration &eff : module.effects) {
+    secondClassCapabilities.insert(eff.name.str());
+  }
+  for (const ast::HandlerDeclaration &h : module.handlers) {
+    secondClassCapabilities.insert(h.name.str());
+  }
+  auto rejectSecondClassType = [&](auto &&self, const ast::TypeReference &ref,
+                                   SourceLocation loc) -> void {
+    if (secondClassCapabilities.contains(ref.name.str())) {
+      throw DiagnosticError(
+          {"sema.escaping_handler_capability",
+           "second-class effect or handler capability `" + ref.name.str() +
+               "` cannot be stored in a resource state field",
+           loc});
+    }
+    for (const ast::TypeReference &arg : ref.arguments) {
+      self(self, arg, loc);
+    }
+  };
+
   std::unordered_set<std::string> resourceNames;
 
   for (const ast::ResourceDeclaration &resource : module.resources) {
@@ -138,6 +159,19 @@ void validateResources(const ast::Module &module) {
              "duplicate resource variable `" + parameter.name + "` in `" +
                  resourceName + "`",
              parameter.location});
+      }
+    }
+
+    std::unordered_set<std::string> resourceLifetimeNames;
+    for (const ast::TransitionParameter &lifetimeParam :
+         resource.lifetimeParameters) {
+      if (!resourceLifetimeNames.insert(lifetimeParam.name).second ||
+          resourceParameterNames.contains(lifetimeParam.name)) {
+        throw DiagnosticError(
+            {"sema.duplicate_lifetime",
+             "duplicate lifetime parameter `@" + lifetimeParam.name + "` in `" +
+                 resourceName + "`",
+             lifetimeParam.location});
       }
     }
 
@@ -164,6 +198,16 @@ void validateResources(const ast::Module &module) {
                    state.name + "`",
                field.location});
         }
+        if (field.type.lifetime &&
+            !resourceLifetimeNames.contains(*field.type.lifetime)) {
+          throw DiagnosticError(
+              {"sema.unknown_lifetime",
+               "unknown lifetime `@" + *field.type.lifetime + "` on field `" +
+                   field.name + "` in `" + resourceName + "`",
+               field.location});
+        }
+        rejectSecondClassType(rejectSecondClassType, field.type.reference,
+                              field.location);
       }
     }
 
@@ -224,6 +268,7 @@ void validateResources(const ast::Module &module) {
       }
 
       std::unordered_set<std::string> parameterNames;
+      std::unordered_set<std::string> transitionLifetimes = resourceLifetimeNames;
       const ast::TransitionParameter *selfParameter = nullptr;
       for (const ast::TransitionParameter &parameter : transition.parameters) {
         if (!parameterNames.insert(parameter.name).second) {
@@ -233,8 +278,38 @@ void validateResources(const ast::Module &module) {
                    "` in transition `" + transition.name + "`",
                parameter.location});
         }
+        if (parameter.isLifetimeEvidence) {
+          if (!transitionLifetimes.insert(parameter.name).second) {
+            throw DiagnosticError(
+                {"sema.duplicate_lifetime",
+                 "duplicate lifetime parameter `@" + parameter.name +
+                     "` in transition `" + transition.name + "`",
+                 parameter.location});
+          }
+          continue;
+        }
+        if (parameter.type.lifetime &&
+            !transitionLifetimes.contains(*parameter.type.lifetime)) {
+          throw DiagnosticError(
+              {"sema.unknown_lifetime",
+               "unknown lifetime `@" + *parameter.type.lifetime +
+                   "` on parameter `" + parameter.name + "` in transition `" +
+                   transition.name + "`",
+               parameter.location});
+        }
         if (parameter.name == "self") {
           selfParameter = &parameter;
+        }
+      }
+      for (const ast::OutlivesClause &clause : transition.outlivesClauses) {
+        if (!transitionLifetimes.contains(clause.longer) ||
+            !transitionLifetimes.contains(clause.shorter)) {
+          throw DiagnosticError(
+              {"sema.unknown_lifetime",
+               "outlives clause `" + clause.str() +
+                   "` references an undeclared lifetime in transition `" +
+                   transition.name + "`",
+               clause.location});
         }
       }
 

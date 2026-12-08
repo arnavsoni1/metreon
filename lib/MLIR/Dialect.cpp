@@ -79,14 +79,18 @@ LogicalResult generics(Operation *op, ArrayAttr values) {
 
 bool payloadType(Type type) {
   if (auto owned = dyn_cast<OwnedType>(type))
-    return !isa<ResourceType, OwnedType>(owned.getValueType()) && payloadType(owned.getValueType());
+    return !isa<ResourceType, OwnedType, ViewType>(owned.getValueType()) &&
+           payloadType(owned.getValueType());
+  if (auto view = dyn_cast<ViewType>(type))
+    return view.getLifetime() && !view.getLifetime().getValue().empty() &&
+           !isa<ResourceType, OwnedType, ViewType>(view.getValueType()) &&
+           payloadType(view.getValueType());
   if (auto unresolved = dyn_cast<UnresolvedType>(type)) {
     auto source = unresolved.getSourceType();
     if (!application(source)) return false;
     auto name = source.getAs<StringAttr>("name").getValue();
-    // Contexts are evidence, never payloads. Import additionally checks all
-    // nominal context declarations and context parameter identities.
-    if (name == "Context" || name.starts_with("Host::") ||
+    // Contexts and lifetimes are compile-time evidence, never runtime payloads.
+    if (name == "Context" || name == "Lifetime" || name.starts_with("Host::") ||
         name.starts_with("Gpu::") || source.get("context")) return false;
   }
   return !isa<NoneType>(type);
@@ -100,7 +104,8 @@ LogicalResult fields(Operation *op, ArrayAttr values, bool named) {
     auto type = dict.getAs<TypeAttr>("type");
     auto ownership = dict.getAs<StringAttr>("ownership");
     if (!type || !payloadType(type.getValue()) || !ownership ||
-        (ownership != "own" && ownership != "none") ||
+        (ownership != "own" && ownership != "none" &&
+         ownership != "view" && ownership != "mut_view") ||
         !application(dict.get("source_type")))
       return op->emitOpError("invalid payload type, ownership or source type");
     if (named) {
@@ -172,8 +177,9 @@ LogicalResult signature(Operation *op, FunctionType type, ArrayAttr params, Arra
 
 LogicalResult callable(Operation *op, FunctionType type, ArrayAttr params, ArrayAttr results,
                        ArrayAttr effects, StringRef domain) {
-  if (domain != "Host" && domain != "Gpu" && domain != "context_independent")
-    return op->emitOpError("only host and GPU callable domains are supported");
+  if (domain != "Host" && domain != "Gpu" && domain != "Tpu" &&
+      domain != "context_independent")
+    return op->emitOpError("only host, GPU, and TPU callable domains are supported");
   if (failed(signature(op, type, params, results))) return failure();
   return applications(op, effects, "effects", true);
 }
@@ -594,6 +600,10 @@ LogicalResult HostIntrinsicOp::verify() {
   bool valid = false;
   if (kind == "host::alloc" || kind == "gpu::alloc")
     valid = args.size() == 1 && args[0].getType().isIndex() && getNumResults() == 1 && span(getResult(0).getType(), kind == "gpu::alloc");
+  else if (kind == "host::slab_slice" || kind == "gpu::slab_slice")
+    valid = args.size() == 3 && span(args[0].getType(), kind == "gpu::slab_slice") &&
+            args[1].getType().isIndex() && args[2].getType().isIndex() &&
+            getNumResults() == 1 && span(getResult(0).getType(), kind == "gpu::slab_slice");
   else if (kind == "host::free" || kind == "gpu::free")
     valid = args.size() == 1 && span(args[0].getType(), kind == "gpu::free") && noResult();
   else if (kind == "host::load")

@@ -141,13 +141,36 @@ class Importer {
     }
     return array(result);
   }
+  static const char *ownershipName(ast::OwnershipQualifier q) {
+    switch (q) {
+    case ast::OwnershipQualifier::None: return "none";
+    case ast::OwnershipQualifier::Own: return "own";
+    case ast::OwnershipQualifier::View: return "view";
+    case ast::OwnershipQualifier::MutView: return "mut_view";
+    }
+    return "none";
+  }
+  static bool compatibleLifetimeType(Type actual, Type expected) {
+    if (actual == expected) return true;
+    if (auto av = dyn_cast<ViewType>(actual), ev = dyn_cast<ViewType>(expected);
+        av && ev) {
+      return av.getIsMutable() == ev.getIsMutable() &&
+             av.getValueType() == ev.getValueType();
+    }
+    if (auto ao = dyn_cast<OwnedType>(actual), eo = dyn_cast<OwnedType>(expected);
+        ao && eo) {
+      return ao.getValueType() == eo.getValueType();
+    }
+    return false;
+  }
   DictionaryAttr properties(const Attributes &attrs) {
     SmallVector<NamedAttribute> values;
     for (const auto &[key, value] : attrs) {
       if (key == "type") {
         auto type = Syntax::valueType(value);
         SmallVector<NamedAttribute> typeAttrs(application(type.reference).getValue());
-        typeAttrs.push_back(named("ownership", str(type.ownership == ast::OwnershipQualifier::Own ? "own" : "none")));
+        typeAttrs.push_back(named("ownership", str(ownershipName(type.ownership))));
+        if (type.lifetime) typeAttrs.push_back(named("lifetime", str(*type.lifetime)));
         values.push_back(named(key, dict(typeAttrs)));
       }
       else values.push_back(named(key, str(value)));
@@ -196,14 +219,22 @@ class Importer {
     if (isa<IntegerType, FloatType, IndexType, NoneType>(type) && !value.reference.arguments.empty())
       fail("builtin scalar type cannot have generic arguments");
     if (value.ownership == ast::OwnershipQualifier::Own && !isa<ResourceType>(type))
-      type = OwnedType::get(&context, type);
+      type = OwnedType::get(&context, type, value.lifetime ? str(*value.lifetime) : StringAttr{});
+    else if (value.ownership == ast::OwnershipQualifier::View ||
+             value.ownership == ast::OwnershipQualifier::MutView)
+      type = ViewType::get(&context, type,
+                           value.lifetime ? str(*value.lifetime) : str(""),
+                           value.ownership == ast::OwnershipQualifier::MutView);
     return type;
   }
   DictionaryAttr parameter(const std::string &name, const ast::ValueType &value,
                            const std::string &owner = {}) {
-    return dict({named("name", str(name)), named("type", TypeAttr::get(valueType(value, owner))),
-        named("ownership", str(value.ownership == ast::OwnershipQualifier::Own ? "own" : "none")),
-        named("source_type", application(value.reference))});
+    SmallVector<NamedAttribute> attrs{
+        named("name", str(name)), named("type", TypeAttr::get(valueType(value, owner))),
+        named("ownership", str(ownershipName(value.ownership))),
+        named("source_type", application(value.reference))};
+    if (value.lifetime) attrs.push_back(named("lifetime", str(*value.lifetime)));
+    return dict(attrs);
   }
   SymbolRefAttr definitionRef(graphir::DefinitionReference ref) {
     // definitionName validates both the index and the declared definition kind.
@@ -464,6 +495,9 @@ class Importer {
         std::optional<std::size_t> self;
         std::size_t evidenceIndex = 0;
         for (const auto &param : params) {
+          if (param.isLifetimeEvidence) {
+            continue;
+          }
           if (param.isContextEvidence) {
             if (evidenceIndex >= evidence.size() || evidence[evidenceIndex].str() != param.str())
               fail("inconsistent context evidence parameter list");
@@ -632,10 +666,16 @@ class Importer {
     SmallVector<Type> inputs, results;
     SmallVector<Attribute> params, resultAttrs;
     SmallVector<Attribute> contextRequirements;
+    SmallVector<Attribute> lifetimeRequirements;
     std::map<graphir::CallableValueId, const graphir::CallableOperation *> operations;
     std::map<graphir::CallableValueId, Type> valueTypes;
     std::map<graphir::CallableValueId, std::vector<graphir::CallableValueId>> valueScopes;
     for (const auto &param : graph.parameters()) {
+      if (param.isLifetimeEvidence) {
+        if (param.id) fail("lifetime parameter has a runtime value ID");
+        lifetimeRequirements.push_back(dict({named("name", str(param.name))}));
+        continue;
+      }
       if (param.context) {
         if (param.id) fail("context parameter has a runtime value ID");
         (void)contextRef(param.context);
@@ -846,7 +886,7 @@ class Importer {
           if (initialized == "true" && op.operands.empty() &&
               (!op.attributes.contains("initializer.kind") || !op.attributes.contains("initializer.value")))
             fail("initialized variable has no initializer");
-          if (!op.operands.empty() && valueTypes.at(op.operands.front()) != valueType(Syntax::valueType(required(op.attributes, "type"))))
+          if (!op.operands.empty() && !compatibleLifetimeType(valueTypes.at(op.operands.front()), valueType(Syntax::valueType(required(op.attributes, "type")))))
             fail("variable initializer type mismatch");
         }
         if (op.kind == graphir::CallableOperationKind::Call) {
@@ -856,7 +896,7 @@ class Importer {
             if (calleeKind != "transition") {
             const auto &target = *callables.at(op.name);
             for (const auto &param : target.parameters())
-              if (!param.context) expectedInputs.push_back(valueType(Syntax::valueType(param.type)));
+              if (!param.context && !param.isLifetimeEvidence) expectedInputs.push_back(valueType(Syntax::valueType(param.type)));
             auto type = valueType(Syntax::valueType(required(target.attributes(), "return_type")));
             if (!isa<NoneType>(type)) expectedResults.push_back(type);
           } else {
@@ -894,10 +934,10 @@ class Importer {
           }
             if (op.operands.size() != expectedInputs.size()) fail("call argument count mismatch");
             for (auto [arg, type] : llvm::zip_equal(op.operands, expectedInputs))
-              if (valueTypes.at(arg) != type) fail("call argument type mismatch");
+              if (!compatibleLifetimeType(valueTypes.at(arg), type)) fail("call argument type mismatch");
             auto result = valueType(Syntax::valueType(required(op.attributes, "type")));
             if ((expectedResults.empty() && !isa<NoneType>(result)) ||
-                (!expectedResults.empty() && result != expectedResults.front())) fail("call result type mismatch");
+                (!expectedResults.empty() && !compatibleLifetimeType(result, expectedResults.front()))) fail("call result type mismatch");
           }
         }
         ids.push_back(integer(id));
@@ -932,7 +972,7 @@ class Importer {
         if (block.terminator.operands.size() != results.size()) fail("return signature mismatch");
         for (auto id : block.terminator.operands) {
           operand(id);
-          if (valueTypes.at(id) != results.front()) fail("return value type mismatch");
+          if (!compatibleLifetimeType(valueTypes.at(id), results.front())) fail("return value type mismatch");
           returns.push_back(integer(id));
         }
         attrs.push_back(named("terminator", str("return")));
@@ -950,6 +990,11 @@ class Importer {
         named("execution_domain", str(required(graph.attributes(), "execution_domain"))),
         named("deferred_body", deferredBody), named("deferred_cfg", array(cfgBlocks))};
     if (graph.context()) attrs.push_back(named("context", contextRef(graph.context())));
+    if (!lifetimeRequirements.empty())
+      attrs.push_back(named("lifetime_requirements", array(lifetimeRequirements)));
+    if (auto outIt = graph.attributes().find("outlives");
+        outIt != graph.attributes().end() && !outIt->second.empty())
+      attrs.push_back(named("outlives", str(outIt->second)));
     std::string owner;
     if (kind == "stage") owner = reference(graph.name()).getRootReference().str();
     create(kind, graph.name(), attrs, false, owner);

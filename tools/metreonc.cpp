@@ -206,6 +206,7 @@ int main(int argc, char **argv) {
     metreon::graphir::Module graph =
         metreon::graphir::lowerModule(module, sourceName, contextOnly);
     if (optimize) metreon::graphir::passes::runDefaultPipeline(graph);
+    else if (emitFormat != "graphir") metreon::graphir::passes::HandlerSpecializationPass{}.run(graph);
 #ifdef METREON_ENABLE_MLIR
     if (emitFormat == "exe") {
       const auto destination = outputPath.empty() ? (inputPath == "-" ? "stdin" : std::filesystem::path(inputPath).stem().string()) : outputPath;

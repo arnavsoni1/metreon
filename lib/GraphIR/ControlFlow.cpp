@@ -210,7 +210,9 @@ private:
         // Evidence regions are transparent to SSA and lexical ownership scopes.
         current = appendBody(operation.body, *current, scopes);
         break;
-      case CallableOperationKind::Block: {
+      case CallableOperationKind::Block:
+      case CallableOperationKind::LifetimeScope:
+      case CallableOperationKind::HandlerRegion: {
         auto nestedScopes = scopes;
         nestedScopes.push_back(operation.id);
         const auto nested = addBlock(nestedScopes, operation.location);
@@ -241,6 +243,9 @@ private:
       case CallableOperationKind::ChannelSend: case CallableOperationKind::ChannelReceive:
       case CallableOperationKind::ProgressMarker:
       case CallableOperationKind::AsyncIssue: case CallableOperationKind::AsyncWait:
+      case CallableOperationKind::Alloc: case CallableOperationKind::BorrowView:
+      case CallableOperationKind::LoanAcquire: case CallableOperationKind::LoanRelease:
+      case CallableOperationKind::Perform: case CallableOperationKind::Resume:
       case CallableOperationKind::ResourceConstruct:
       case CallableOperationKind::ResourceFieldRead:
       case CallableOperationKind::ResourceFieldWrite:

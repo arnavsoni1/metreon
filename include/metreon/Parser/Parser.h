@@ -27,6 +27,11 @@ private:
   lexer::Token expectWord(const std::string &word);
   ast::ContextDeclaration parseContextDeclaration();
   ast::ResourceDeclaration parseResourceDeclaration();
+  ast::EffectDeclaration parseEffectDeclaration();
+  ast::EffectOperationDeclaration parseEffectOperationDeclaration();
+  ast::HandlerDeclaration parseHandlerDeclaration();
+  ast::Statement parseHandleStatement(bool isReturnHandle);
+  ast::Expression parsePerformExpression();
   ast::CallableDeclaration parseCallableDeclaration(bool isKernel);
   ast::Statement parseBlock();
   ast::Statement parseStatement();
@@ -41,6 +46,10 @@ private:
   ast::Expression parsePrimary();
   ast::Expression parseNamedExpression(ast::QualifiedName name);
   std::vector<ast::AllowsClause> parseAllowsClauses();
+  void parseWhereClauses(std::vector<ast::AllowsClause> &allows,
+                         std::vector<ast::OutlivesClause> &outlives);
+  std::optional<std::string> parseOptionalLifetimeArg();
+  std::vector<ast::TransitionParameter> parseLifetimeParameters();
   ast::LiteralInitializer parseLiteralInitializer();
   ast::ResourceStateDeclaration parseResourceStateDeclaration();
   ast::ResourceAccumulatorDeclaration parseResourceAccumulatorDeclaration();

@@ -1,8 +1,10 @@
 #include "metreon/MLIR/HostExecution.h"
 #include "metreon/MLIR/Dialect.h"
+#include "metreon/MLIR/DropElaboration.h"
 #include "metreon/MLIR/GPUVerification.h"
 #include "metreon/MLIR/ResourceDialectLowering.h"
 #include "metreon/MLIR/ResourceLowering.h"
+#include "metreon/MLIR/StaticArenaPlanner.h"
 #include "CanonicalSyntax.h"
 #include "ScalarLowering.h"
 
@@ -102,7 +104,8 @@ struct HostConversion : OpConversionPattern<HostIntrinsicOp> {
 };
 } // namespace
 
-FailureOr<OwningOpRef<ModuleOp>> importHostExecution(const graphir::Module &source, MLIRContext &context) {
+FailureOr<OwningOpRef<ModuleOp>> importHostExecution(const graphir::Module &source, MLIRContext &context,
+                                                     bool enableStaticArenaPlanning) {
   try {
     // Select all `Host` procedures plus all `context_independent` procedures
     // except uncalled resource/view/buffer typestate helpers (so device-side
@@ -213,7 +216,12 @@ FailureOr<OwningOpRef<ModuleOp>> importHostExecution(const graphir::Module &sour
       return std::move(*result);
     }
     auto result = detail::lowerScalarCFG(source, graphs, context, 64, false, true);
-    if (failed(result) || failed(verifyHostContexts(**result))) return failure();
+    if (failed(result) || failed(elaborateMetreonDrops(**result)))
+      return failure();
+    if (enableStaticArenaPlanning && failed(planStaticSlabArenas(**result)))
+      return failure();
+    if (failed(verifyHostContexts(**result)))
+      return failure();
     return std::move(*result);
   } catch (const std::exception &error) {
     emitError(FileLineColLoc::get(&context, source.sourceName(), 1, 1)) << "GraphIR host executable import: " << error.what();
@@ -243,7 +251,21 @@ LogicalResult verifyHostContexts(ModuleOp module) {
         StringRef required = kind.starts_with("host::") ? "host_memory" : "";
         ContextOp target;
         if (kind == "host::print_f32") required = "host_io";
+        if (kind == "host::slab_slice") {
+          if (intrinsic.getInputs().size() != 3 || intrinsic.getNumResults() != 1) {
+            reject(op, "host::slab_slice requires (slab, offset, count) -> span");
+            return;
+          }
+          required = "host_memory";
+        }
         if (kind == "gpu::alloc") required = "gpu_alloc";
+        if (kind == "gpu::slab_slice") {
+          if (intrinsic.getInputs().size() != 3 || intrinsic.getNumResults() != 1) {
+            reject(op, "gpu::slab_slice requires (slab, offset, count) -> span");
+            return;
+          }
+          required = "gpu_alloc";
+        }
         if (kind == "gpu::free") required = "gpu_free";
         if (kind == "gpu::upload" || kind == "gpu::download") required = "gpu_copy";
         if (kind == "gpu::wait") required = "gpu_await";
@@ -325,6 +347,8 @@ LogicalResult verifyHostContexts(ModuleOp module) {
     });
   });
   if (!valid) return failure();
+  if (failed(verifyStaticSlabDisjointness(module))) return failure();
+  if (failed(verifyElaboratedOwnershipAndDrops(module))) return failure();
   return verifyGPUContextHierarchyAndLoans(module);
 }
 

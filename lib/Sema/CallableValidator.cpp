@@ -37,7 +37,12 @@ bool isInteger(const std::string &name) {
 }
 
 bool isFloating(const std::string &name) {
-  return name == "f16" || name == "f32" || name == "f64";
+  return name == "f16" || name == "bf16" || name == "f32" || name == "f64";
+}
+
+bool isBorrowQualifier(ast::OwnershipQualifier q) {
+  return q == ast::OwnershipQualifier::View ||
+         q == ast::OwnershipQualifier::MutView;
 }
 
 struct Callable {
@@ -50,16 +55,41 @@ struct Transition {
   const ast::ResourceTransitionDeclaration *declaration;
 };
 
+struct AsyncLoan {
+  std::string loanLifetime;
+  bool isMutable = false;
+  SourceLocation location;
+};
+
+struct CallBorrowRecord {
+  std::string rootLocal;
+  bool isMutable = false;
+  std::string bufferLifetime;
+  SourceLocation location;
+};
+
+struct ActiveHandlerFrame {
+  std::string alias;
+  const ast::EffectDeclaration *effect = nullptr;
+  ast::TypeReference handledEffectRef;
+  std::unordered_map<std::string, std::string> lifetimeBindings;
+};
+
 struct Local {
   ast::ValueType type;
-  bool initialized;
+  bool initialized = false;
   bool consumed = false;
   bool constant = false;
+  std::string borrowedFrom = {};
+  std::size_t sharedBorrows = 0;
+  bool mutableBorrowed = false;
+  std::vector<AsyncLoan> asyncLoans = {};
 };
 using Scopes = std::vector<std::unordered_map<std::string, Local>>;
 enum Flow : unsigned { Next = 1, Returned = 2, Broken = 4, Continued = 8 };
 struct LoopFrame {
   std::size_t depth;
+  std::size_t lifetimeDepth;
   std::vector<Scopes> breaks;
   std::vector<Scopes> continues;
 };
@@ -72,6 +102,17 @@ public:
 private:
   void validateSignature(const Callable &callable);
   void validateType(const ast::ValueType &type, bool allowVoid = false) const;
+  void validateLifetimeInScope(const ast::ValueType &type) const;
+  bool outlives(const std::string &longer, const std::string &shorter) const;
+  std::string lifetimeArgument(const ast::Expression &arg);
+  Local *findLocal(const std::string &name);
+  std::string rootBorrowedLocal(const std::string &name) const;
+  void popScope(const std::optional<std::string> &exitingLifetime = std::nullopt);
+  void checkBorrowConflict(const std::string &rootName, bool isMutable,
+                           SourceLocation location) const;
+  void acquireAsyncLoans(const std::string &loanLifetime,
+                         const std::vector<CallBorrowRecord> &borrows);
+  void releaseAsyncLoans(const std::string &loanLifetime);
   void requireCapabilities(const std::vector<ast::TypeReference> &capabilities,
                            const ast::ContextDeclaration *context,
                            SourceLocation location) const;
@@ -80,12 +121,15 @@ private:
   Local &lookup(const ast::Expression &expression);
   ast::ValueType expression(const ast::Expression &expression);
   ast::ValueType call(const ast::Expression &expression);
+  ast::ValueType borrowBuiltin(const ast::Expression &expression);
   ast::ValueType gpuBuiltin(const ast::Expression &expression);
   ast::ValueType hostBuiltin(const ast::Expression &expression);
+  ast::ValueType tpuBuiltin(const ast::Expression &expression);
   ast::ValueType channelBuiltin(const ast::Expression &expression);
   void match(const ast::Expression &expression, const ast::ValueType &actual,
-             const ast::ValueType &expected);
-  unsigned block(const ast::Statement &block, bool nested);
+             const ast::ValueType &expected, bool isReturn = false);
+  unsigned block(const ast::Statement &block, bool nested,
+                 const std::optional<std::string> &scopeLifetime = std::nullopt);
   unsigned conditional(const ast::Statement &statement);
   unsigned loop(const ast::Statement &statement);
   void merge(const std::vector<Scopes> &paths);
@@ -97,25 +141,252 @@ private:
              SourceLocation location) const;
   ast::ValueType transitionCall(const ast::Expression &expression,
                                const Transition &transition);
+  bool isDeclaredEffect(const ast::TypeReference &ref) const;
+  bool isHandledEffect(const ast::TypeReference &ref) const;
+  ast::ValueType performExpr(const ast::Expression &expr);
+  unsigned handleStmt(const ast::Statement &statement);
 
   const ast::Module &module_;
   bool contextOnly_;
   CallableAnalysis analysis_;
   std::unordered_map<std::string, const ast::ContextDeclaration *> contexts_;
   std::unordered_map<std::string, const ast::ResourceDeclaration *> states_;
+  std::unordered_map<std::string, const ast::EffectDeclaration *> effects_;
+  std::unordered_map<std::string, const ast::HandlerDeclaration *> handlers_;
   std::unordered_map<std::string, Callable> callables_;
   std::unordered_map<std::string, Transition> transitions_;
   std::vector<std::unordered_map<std::string, Local>> scopes_;
   std::vector<LoopFrame> loops_;
+  std::vector<ActiveHandlerFrame> handledEffects_;
   const ast::CallableDeclaration *current_ = nullptr;
   const ast::ContextDeclaration *context_ = nullptr;
   std::string contextParameter_;
   bool isKernel_ = false;
   std::unordered_map<const ast::CallableDeclaration *, std::string> stagePipelines_;
+  std::unordered_set<std::string> signatureLifetimes_;
+  std::unordered_set<std::string> declaredLifetimes_;
+  std::unordered_set<std::string> autoAwaitLifetimes_;
+  std::vector<std::string> lifetimeStack_;
+  std::unordered_map<std::string, std::unordered_set<std::string>> outlivesEdges_;
+  bool collectingCallBorrows_ = false;
+  std::vector<CallBorrowRecord> activeCallBorrows_;
 };
 
 void Validator::validateType(const ast::ValueType &type, bool allowVoid) const {
   validateValueType(module_, type, allowVoid);
+}
+
+void Validator::validateLifetimeInScope(const ast::ValueType &type) const {
+  if (type.lifetime && !declaredLifetimes_.contains(*type.lifetime)) {
+    fail("unknown_lifetime",
+         "unknown lifetime `@" + *type.lifetime + "` in type `" + type.str() + "`",
+         type.location);
+  }
+}
+
+bool Validator::outlives(const std::string &longer,
+                         const std::string &shorter) const {
+  if (longer == shorter) return true;
+  if (signatureLifetimes_.contains(longer) &&
+      !signatureLifetimes_.contains(shorter) &&
+      declaredLifetimes_.contains(shorter)) {
+    return true;
+  }
+  std::unordered_set<std::string> visited;
+  std::vector<std::string> worklist = {longer};
+  visited.insert(longer);
+  for (std::size_t i = 0; i < worklist.size(); ++i) {
+    const std::string curr = worklist[i];
+    if (auto it = outlivesEdges_.find(curr); it != outlivesEdges_.end()) {
+      for (const auto &next : it->second) {
+        if (next == shorter) return true;
+        if (visited.insert(next).second) worklist.push_back(next);
+      }
+    }
+    for (std::size_t s = 0; s < lifetimeStack_.size(); ++s) {
+      if (lifetimeStack_[s] == curr) {
+        for (std::size_t t = s + 1; t < lifetimeStack_.size(); ++t) {
+          if (lifetimeStack_[t] == shorter) return true;
+          if (visited.insert(lifetimeStack_[t]).second)
+            worklist.push_back(lifetimeStack_[t]);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+std::string Validator::lifetimeArgument(const ast::Expression &arg) {
+  if (arg.kind != ast::ExpressionKind::ContextReference ||
+      arg.name.components.size() != 1) {
+    fail("invalid_lifetime_argument",
+         "expected a compile-time lifetime argument `@name`", arg.location);
+  }
+  const std::string name = arg.name.str();
+  if (!declaredLifetimes_.contains(name)) {
+    fail("unknown_lifetime", "unknown lifetime `@" + name + "`", arg.location);
+  }
+  auto &info = analysis_.expressions[&arg];
+  info.lifetimeName = name;
+  return name;
+}
+
+Local *Validator::findLocal(const std::string &name) {
+  for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+    auto found = scope->find(name);
+    if (found != scope->end()) return &found->second;
+  }
+  return nullptr;
+}
+
+std::string Validator::rootBorrowedLocal(const std::string &name) const {
+  std::string current = name;
+  for (std::size_t guard = 0; guard < 64; ++guard) {
+    const Local *loc = nullptr;
+    for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+      auto found = scope->find(current);
+      if (found != scope->end()) {
+        loc = &found->second;
+        break;
+      }
+    }
+    if (!loc || loc->borrowedFrom.empty()) return current;
+    current = loc->borrowedFrom;
+  }
+  return current;
+}
+
+void Validator::checkBorrowConflict(const std::string &rootName, bool isMutable,
+                                    SourceLocation location) const {
+  const Local *root = nullptr;
+  for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+    auto found = scope->find(rootName);
+    if (found != scope->end()) {
+      root = &found->second;
+      break;
+    }
+  }
+  if (root) {
+    bool hasMutAsync = false;
+    bool hasSharedAsync = false;
+    for (const auto &loan : root->asyncLoans) {
+      if (loan.isMutable) hasMutAsync = true;
+      else hasSharedAsync = true;
+    }
+    if (isMutable) {
+      if (root->mutableBorrowed || hasMutAsync) {
+        fail("double_mutable_borrow",
+             "cannot create a second mutable borrow of `" + rootName +
+                 "` while an exclusive borrow or async write loan is active",
+             location);
+      }
+      if (root->sharedBorrows > 0 || hasSharedAsync) {
+        fail("mutable_borrow_conflict",
+             "cannot mutably borrow `" + rootName +
+                 "` while an immutable borrow or async read loan is active",
+             location);
+      }
+    } else {
+      if (root->mutableBorrowed || hasMutAsync) {
+        fail("mutable_borrow_conflict",
+             "cannot borrow `" + rootName +
+                 "` while an exclusive mutable borrow or async write loan is active",
+             location);
+      }
+    }
+  }
+  if (collectingCallBorrows_) {
+    for (const auto &existing : activeCallBorrows_) {
+      if (existing.rootLocal != rootName) continue;
+      if (isMutable && existing.isMutable) {
+        fail("double_mutable_borrow",
+             "cannot pass multiple mutable views of `" + rootName +
+                 "` to the same call",
+             location);
+      }
+      if (isMutable || existing.isMutable) {
+        fail("mutable_borrow_conflict",
+             "cannot pass both mutable and shared views of `" + rootName +
+                 "` to the same call",
+             location);
+      }
+    }
+  }
+}
+
+void Validator::acquireAsyncLoans(const std::string &loanLifetime,
+                                  const std::vector<CallBorrowRecord> &borrows) {
+  for (const auto &rec : borrows) {
+    if (!outlives(rec.bufferLifetime, loanLifetime)) {
+      fail("loan_outlives_buffer",
+           "async loan in `@" + loanLifetime + "` outlives buffer `" +
+               rec.rootLocal + "` in `@" + rec.bufferLifetime + "`",
+           rec.location);
+    }
+    if (Local *root = findLocal(rec.rootLocal)) {
+      root->asyncLoans.push_back(
+          AsyncLoan{loanLifetime, rec.isMutable, rec.location});
+    }
+  }
+}
+
+void Validator::releaseAsyncLoans(const std::string &loanLifetime) {
+  for (auto &scope : scopes_) {
+    for (auto &[name, local] : scope) {
+      (void)name;
+      std::erase_if(local.asyncLoans, [&](const AsyncLoan &loan) {
+        return loanLifetime.empty() || loan.loanLifetime == loanLifetime;
+      });
+    }
+  }
+}
+
+void Validator::popScope(const std::optional<std::string> &exitingLifetime) {
+  if (scopes_.empty()) return;
+  auto exiting = std::move(scopes_.back());
+  scopes_.pop_back();
+  // Release borrows held by locals leaving scope.
+  for (const auto &[name, local] : exiting) {
+    (void)name;
+    if (!local.borrowedFrom.empty()) {
+      if (Local *root = findLocal(local.borrowedFrom)) {
+        if (local.type.ownership == ast::OwnershipQualifier::MutView) {
+          root->mutableBorrowed = false;
+        } else if (local.type.ownership == ast::OwnershipQualifier::View &&
+                   root->sharedBorrows > 0) {
+          --root->sharedBorrows;
+        }
+      }
+    }
+  }
+  if (exitingLifetime && autoAwaitLifetimes_.contains(*exitingLifetime)) {
+    releaseAsyncLoans(*exitingLifetime);
+  }
+  // Check for unawaited async loans on buffers leaving this scope.
+  for (const auto &[name, local] : exiting) {
+    if (!local.asyncLoans.empty()) {
+      fail("active_async_loan",
+           "buffer `" + name + "` leaves scope while an async loan in `@" +
+               local.asyncLoans.front().loanLifetime +
+               "` is still active; await before leaving scope",
+           local.asyncLoans.front().location);
+    }
+  }
+  if (exitingLifetime) {
+    for (const auto &scope : scopes_) {
+      for (const auto &[name, local] : scope) {
+        for (const auto &loan : local.asyncLoans) {
+          if (loan.loanLifetime == *exitingLifetime) {
+            fail("active_async_loan",
+                 "lifetime `@" + *exitingLifetime +
+                     "` exits while async loan on `" + name +
+                     "` is still active; await before exiting lifetime",
+                 loan.location);
+          }
+        }
+      }
+    }
+  }
 }
 
 void Validator::requireCapabilities(
@@ -132,27 +403,72 @@ void Validator::requireCapabilities(
   }
 }
 
+bool Validator::isDeclaredEffect(const ast::TypeReference &ref) const {
+  return effects_.contains(ref.name.str());
+}
+
+bool Validator::isHandledEffect(const ast::TypeReference &ref) const {
+  const std::string targetStr = ref.str();
+  const std::string targetName = ref.name.str();
+  for (auto it = handledEffects_.rbegin(); it != handledEffects_.rend(); ++it) {
+    if (it->handledEffectRef.str() == targetStr ||
+        (ref.arguments.empty() && it->effect->name.str() == targetName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void Validator::requireEffects(const std::vector<ast::TypeReference> &effects,
                                SourceLocation location) const {
   if (contextOnly_) return;
+  std::vector<ast::TypeReference> capEffects;
   for (const auto &effect : effects) {
+    if (isDeclaredEffect(effect)) {
+      if (isHandledEffect(effect)) continue; // Discharged by enclosing handler!
+      if (std::none_of(current_->effects.begin(), current_->effects.end(),
+                       [&](const auto &declared) {
+                         return declared.str() == effect.str() ||
+                                (declared.arguments.empty() &&
+                                 declared.name.str() == effect.name.str());
+                       })) {
+        fail("unhandled_effect",
+             "unhandled algebraic effect `" + effect.str() +
+                 "`; handle it with `handle ... with { ... }` or declare it in `!{...}`",
+             location);
+      }
+      continue;
+    }
     if (std::none_of(current_->effects.begin(), current_->effects.end(),
                      [&](const auto &declared) { return declared.str() == effect.str(); })) {
       fail("undeclared_effect", "call requires effect `" + effect.str() +
                                     "` in the enclosing signature", location);
     }
+    capEffects.push_back(effect);
   }
-  requireCapabilities(effects, context_, location);
+  requireCapabilities(capEffects, context_, location);
 }
 
 void Validator::validateSignature(const Callable &callable) {
   const auto &declaration = *callable.declaration;
   std::unordered_set<std::string> names;
+  std::unordered_set<std::string> sigLifetimes;
   const ast::ContextDeclaration *context = nullptr;
   for (const auto &parameter : declaration.parameters) {
     if (!names.insert(parameter.name).second) {
       fail("duplicate_callable_parameter", "duplicate parameter `" + parameter.name + "`",
            parameter.location);
+    }
+    if (parameter.isLifetimeEvidence) {
+      if (parameter.name == "cx") {
+        fail("invalid_lifetime_name", "lifetime parameter cannot be named `@cx`",
+             parameter.location);
+      }
+      if (!sigLifetimes.insert(parameter.name).second) {
+        fail("duplicate_lifetime", "duplicate lifetime parameter `@" + parameter.name + "`",
+             parameter.location);
+      }
+      continue;
     }
     if (!parameter.isContextEvidence) {
       validateType(parameter.type);
@@ -178,8 +494,27 @@ void Validator::validateSignature(const Callable &callable) {
            parameter.location);
     }
   }
+  for (const auto &parameter : declaration.parameters) {
+    if (!parameter.isCompileTimeEvidence() && parameter.type.lifetime &&
+        !sigLifetimes.contains(*parameter.type.lifetime)) {
+      fail("unknown_lifetime",
+           "unknown lifetime `@" + *parameter.type.lifetime + "` on parameter `" +
+               parameter.name + "`",
+           parameter.location);
+    }
+  }
   validateType(declaration.resultType, true);
-  requireCapabilities(declaration.effects, context, declaration.location);
+  if (declaration.resultType.lifetime &&
+      !sigLifetimes.contains(*declaration.resultType.lifetime)) {
+    fail("unknown_lifetime",
+         "unknown lifetime `@" + *declaration.resultType.lifetime + "` on return type",
+         declaration.resultType.location);
+  }
+  std::vector<ast::TypeReference> capabilityEffects;
+  for (const auto &eff : declaration.effects) {
+    if (!isDeclaredEffect(eff)) capabilityEffects.push_back(eff);
+  }
+  requireCapabilities(capabilityEffects, context, declaration.location);
   for (const auto &clause : declaration.allowsClauses) {
     if (!context || clause.context.str() != context->identifier) {
       fail("invalid_context_requirement", "where clauses must name the selected execution context",
@@ -187,12 +522,52 @@ void Validator::validateSignature(const Callable &callable) {
     }
     requireCapabilities(clause.capabilities, context, clause.location);
   }
+  std::unordered_map<std::string, std::unordered_set<std::string>> edges;
+  for (const auto &clause : declaration.outlivesClauses) {
+    if (!sigLifetimes.contains(clause.longer)) {
+      fail("unknown_lifetime",
+           "unknown lifetime `@" + clause.longer + "` in `" + clause.str() + "`",
+           clause.location);
+    }
+    if (!sigLifetimes.contains(clause.shorter)) {
+      fail("unknown_lifetime",
+           "unknown lifetime `@" + clause.shorter + "` in `" + clause.str() + "`",
+           clause.location);
+    }
+    if (clause.longer != clause.shorter) {
+      edges[clause.longer].insert(clause.shorter);
+    }
+  }
+  for (const auto &clause : declaration.outlivesClauses) {
+    if (clause.longer == clause.shorter) continue;
+    std::unordered_set<std::string> visited = {clause.shorter};
+    std::vector<std::string> worklist = {clause.shorter};
+    for (std::size_t i = 0; i < worklist.size(); ++i) {
+      if (auto it = edges.find(worklist[i]); it != edges.end()) {
+        for (const auto &next : it->second) {
+          if (next == clause.longer) {
+            fail("cyclic_lifetime_outlives",
+                 "cyclic outlives constraint involving `@" + clause.longer +
+                     "` and `@" + clause.shorter + "`",
+                 clause.location);
+          }
+          if (visited.insert(next).second) worklist.push_back(next);
+        }
+      }
+    }
+  }
   analysis_.contexts.emplace(&declaration, context);
 }
 
 CallableAnalysis Validator::run() {
   for (const auto &context : module_.contexts) {
     contexts_.emplace(context.identifier, &context);
+  }
+  for (const auto &eff : module_.effects) {
+    effects_.emplace(eff.name.str(), &eff);
+  }
+  for (const auto &h : module_.handlers) {
+    handlers_.emplace(h.name.str(), &h);
   }
   for (const auto &resource : module_.resources) {
     for (const auto &state : resource.states) {
@@ -252,15 +627,33 @@ CallableAnalysis Validator::run() {
     contextParameter_ = context_ ? "cx" : "";
     scopes_.clear();
     loops_.clear();
+    handledEffects_.clear();
+    signatureLifetimes_.clear();
+    declaredLifetimes_.clear();
+    autoAwaitLifetimes_.clear();
+    lifetimeStack_.clear();
+    outlivesEdges_.clear();
+    for (const auto &parameter : declaration->parameters) {
+      if (parameter.isLifetimeEvidence) {
+        signatureLifetimes_.insert(parameter.name);
+        declaredLifetimes_.insert(parameter.name);
+      }
+    }
+    for (const auto &clause : declaration->outlivesClauses) {
+      if (clause.longer != clause.shorter) {
+        outlivesEdges_[clause.longer].insert(clause.shorter);
+      }
+    }
     scopes_.emplace_back();
     for (const auto &parameter : declaration->parameters) {
-      if (!parameter.isContextEvidence)
+      if (!parameter.isCompileTimeEvidence())
         scopes_.back().emplace(parameter.name, Local{parameter.type, true});
     }
     const auto flow = block(declaration->body, false);
     if (!isVoid(declaration->resultType) && (flow & Next))
       fail("missing_return", "callable `" + declaration->name.str() +
            "` must return `" + declaration->resultType.str() + "`", declaration->location);
+    popScope();
   }
   return std::move(analysis_);
 }
@@ -282,6 +675,22 @@ Local &Validator::lookup(const ast::Expression &expression) {
   }
   if (expression.name.str() == contextParameter_ || contexts_.contains(expression.name.str())) {
     fail("runtime_context_value", "context evidence cannot be a runtime value", expression.location);
+  }
+  if (declaredLifetimes_.contains(expression.name.str())) {
+    fail("runtime_lifetime_value", "lifetime evidence cannot be a runtime value", expression.location);
+  }
+  const std::string refName = expression.name.str();
+  if (refName == "resume") {
+    fail("escaping_continuation",
+         "`resume` continuation cannot be used as a runtime value", expression.location);
+  }
+  if (effects_.contains(refName) || handlers_.contains(refName) ||
+      std::any_of(handledEffects_.begin(), handledEffects_.end(),
+                  [&](const ActiveHandlerFrame &f) { return f.alias == refName; })) {
+    fail("escaping_handler_capability",
+         "handler capability `" + refName +
+             "` is second-class and cannot be stored, returned, or passed as a runtime value",
+         expression.location);
   }
   fail("unknown_variable", "unknown variable `" + expression.name.str() + "`", expression.location);
 }
@@ -310,14 +719,34 @@ ast::ValueType Validator::expression(const ast::Expression &expr) {
     Local &local = lookup(expr);
     type = local.type;
     if (type.ownership == ast::OwnershipQualifier::Own) {
+      if (local.mutableBorrowed || local.sharedBorrows > 0) {
+        fail("move_while_borrowed",
+             "cannot move owned value `" + expr.name.str() +
+                 "` while it is actively borrowed",
+             expr.location);
+      }
+      if (!local.asyncLoans.empty()) {
+        fail("move_while_loaned",
+             "cannot move owned value `" + expr.name.str() +
+                 "` while an async loan in `@" +
+                 local.asyncLoans.front().loanLifetime + "` is active",
+             expr.location);
+      }
       local.consumed = true;
     }
     break;
   }
   case ast::ExpressionKind::ContextReference:
+    if (declaredLifetimes_.contains(expr.name.str())) {
+      fail("runtime_lifetime_value",
+           "lifetime evidence cannot be stored or returned", expr.location);
+    }
     fail("runtime_context_value", "context evidence cannot be stored or returned", expr.location);
   case ast::ExpressionKind::Call:
     type = call(expr);
+    break;
+  case ast::ExpressionKind::Perform:
+    type = performExpr(expr);
     break;
   case ast::ExpressionKind::Range:
     fail("range_outside_for", "ranges are currently supported only as for iterables", expr.location);
@@ -367,8 +796,34 @@ ast::ValueType Validator::expression(const ast::Expression &expr) {
 }
 
 void Validator::match(const ast::Expression &expr, const ast::ValueType &actual,
-                      const ast::ValueType &expected) {
+                      const ast::ValueType &expected, bool isReturn) {
   bool matches = actual.str() == expected.str();
+  if (!matches && isBorrowQualifier(actual.ownership) &&
+      actual.ownership == expected.ownership &&
+      actual.reference.str() == expected.reference.str() &&
+      actual.lifetime && expected.lifetime) {
+    if (!outlives(*actual.lifetime, *expected.lifetime)) {
+      fail(isReturn ? "escaping_view" : "lifetime_mismatch",
+           isReturn
+               ? ("borrowed view with lifetime `@" + *actual.lifetime +
+                  "` cannot escape into return lifetime `@" +
+                  *expected.lifetime + "`")
+               : ("lifetime `@" + *actual.lifetime +
+                  "` does not outlive required lifetime `@" +
+                  *expected.lifetime + "`"),
+           expr.location);
+    }
+    matches = true;
+  } else if (!matches && actual.ownership == ast::OwnershipQualifier::Own &&
+             expected.ownership == ast::OwnershipQualifier::Own &&
+             actual.reference.str() == expected.reference.str() &&
+             actual.lifetime && expected.lifetime &&
+             *actual.lifetime != *expected.lifetime) {
+    fail(isReturn ? "escaping_owned" : "lifetime_mismatch",
+         "owned value in lifetime `@" + *actual.lifetime +
+             "` does not match required lifetime `@" + *expected.lifetime + "`",
+         expr.location);
+  }
   if (expr.kind == ast::ExpressionKind::Literal) {
     validateLiteralType(expected, expr.literal);
     matches = true;
@@ -389,6 +844,17 @@ void Validator::merge(const std::vector<Scopes> &paths) {
         const auto &other = paths[path].at(depth).at(name);
         local.initialized &= other.initialized;
         local.consumed |= other.consumed;
+        local.sharedBorrows = std::max(local.sharedBorrows, other.sharedBorrows);
+        local.mutableBorrowed |= other.mutableBorrowed;
+        for (const auto &loan : other.asyncLoans) {
+          const bool exists = std::any_of(
+              local.asyncLoans.begin(), local.asyncLoans.end(),
+              [&](const AsyncLoan &curr) {
+                return curr.loanLifetime == loan.loanLifetime &&
+                       curr.isMutable == loan.isMutable;
+              });
+          if (!exists) local.asyncLoans.push_back(loan);
+        }
       }
 }
 
@@ -448,7 +914,7 @@ unsigned Validator::loop(const ast::Statement &statement) {
   }
   const auto conditionState = scopes_;
   const auto entry = isFor ? conditionState : beforeCondition;
-  loops_.push_back({entry.size(), {}, {}});
+  loops_.push_back({entry.size(), lifetimeStack_.size(), {}, {}});
   if (isFor) {
     scopes_.emplace_back();
     scopes_.back().emplace(statement.variable.name, Local{statement.variable.type, true, false, true});
@@ -472,7 +938,8 @@ unsigned Validator::loop(const ast::Statement &statement) {
   return (exits.empty() ? 0u : static_cast<unsigned>(Next)) | (flow & Returned);
 }
 
-unsigned Validator::block(const ast::Statement &body, bool nested) {
+unsigned Validator::block(const ast::Statement &body, bool nested,
+                          const std::optional<std::string> &scopeLifetime) {
   if (nested) {
     scopes_.emplace_back();
   }
@@ -486,7 +953,9 @@ unsigned Validator::block(const ast::Statement &body, bool nested) {
     case ast::StatementKind::Variable: {
       const auto &variable = statement.variable;
       validateType(variable.type);
-      if (scopes_.back().contains(variable.name) || variable.name == contextParameter_) {
+      validateLifetimeInScope(variable.type);
+      if (scopes_.back().contains(variable.name) || variable.name == contextParameter_ ||
+          declaredLifetimes_.contains(variable.name)) {
         fail(isKernel_ ? "duplicate_kernel_variable" : "duplicate_local_variable",
              "duplicate local `" + variable.name + "`", variable.location);
       }
@@ -496,7 +965,21 @@ unsigned Validator::block(const ast::Statement &body, bool nested) {
       if (variable.initializer) {
         const auto type = expression(*variable.initializer);
         match(*variable.initializer, type, variable.type);
-        scopes_.back().at(variable.name).initialized = true;
+        auto &varLocal = scopes_.back().at(variable.name);
+        varLocal.initialized = true;
+        if (const auto initIt = analysis_.expressions.find(&*variable.initializer);
+            initIt != analysis_.expressions.end() &&
+            initIt->second.borrowSource.has_value()) {
+          const std::string &rootName = *initIt->second.borrowSource;
+          varLocal.borrowedFrom = rootName;
+          if (Local *root = findLocal(rootName)) {
+            if (variable.type.ownership == ast::OwnershipQualifier::MutView) {
+              root->mutableBorrowed = true;
+            } else if (variable.type.ownership == ast::OwnershipQualifier::View) {
+              ++root->sharedBorrows;
+            }
+          }
+        }
       } else if (variable.isConstant) {
         fail("uninitialized_const_variable", "const variable requires an initializer", variable.location);
       }
@@ -512,15 +995,68 @@ unsigned Validator::block(const ast::Statement &body, bool nested) {
     case ast::StatementKind::Block:
       exit = block(statement, true);
       break;
+    case ast::StatementKind::LifetimeScope: {
+      const std::string &life = statement.lifetimeName;
+      if (life == "cx") {
+        fail("invalid_lifetime_name", "lifetime scope cannot be named `@cx`",
+             statement.location);
+      }
+      if (!declaredLifetimes_.insert(life).second) {
+        fail("duplicate_lifetime", "duplicate lifetime `@" + life + "`",
+             statement.location);
+      }
+      if (statement.autoAwait) {
+        if (!statement.expression) {
+          fail("invalid_context_argument", "`gpu::scope` requires `(@cx)` context evidence",
+               statement.location);
+        }
+        contextArgument(*statement.expression);
+        if (!context_ || context_->name.components.empty() ||
+            context_->name.components.front() != "Host" ||
+            context_->name.components.back() == "Loop") {
+          fail("host_execution_context",
+               "`gpu::scope` requires a Host execution context",
+               statement.location);
+        }
+        const auto awaitGrant = simpleType("gpu_await", statement.location).reference;
+        requireCapabilities({awaitGrant}, context_, statement.location);
+        requireEffects({awaitGrant}, statement.location);
+        autoAwaitLifetimes_.insert(life);
+      }
+      lifetimeStack_.push_back(life);
+      exit = block(statement.statements.at(0), true, life);
+      lifetimeStack_.pop_back();
+      if (statement.autoAwait) {
+        autoAwaitLifetimes_.erase(life);
+      }
+      declaredLifetimes_.erase(life);
+      break;
+    }
+    case ast::StatementKind::Handle:
+      exit = handleStmt(statement);
+      break;
     case ast::StatementKind::Return:
       if (statement.expression) {
         const auto type = expression(*statement.expression);
         if (isVoid(current_->resultType)) {
           fail("unexpected_return_value", "void callables require a bare return", statement.location);
         }
-        match(*statement.expression, type, current_->resultType);
+        match(*statement.expression, type, current_->resultType, /*isReturn=*/true);
       } else if (!isVoid(current_->resultType)) {
         fail("missing_return_value", "return requires a value", statement.location);
+      }
+      for (const auto &scope : scopes_) {
+        for (const auto &[name, local] : scope) {
+          for (const auto &loan : local.asyncLoans) {
+            if (!autoAwaitLifetimes_.contains(loan.loanLifetime)) {
+              fail("active_async_loan",
+                   "cannot return while buffer `" + name +
+                       "` has an active async loan in unmanaged lifetime `@" +
+                       loan.loanLifetime + "`",
+                   statement.location);
+            }
+          }
+        }
       }
       exit = Returned;
       break;
@@ -555,6 +1091,30 @@ unsigned Validator::block(const ast::Statement &body, bool nested) {
     case ast::StatementKind::Break: case ast::StatementKind::Continue: {
       if (loops_.empty()) fail("loop_control_outside_loop", "break and continue require an enclosing loop", statement.location);
       auto state = scopes_;
+      // Handle lifetimes exited by breaking/continuing out of the loop body.
+      for (std::size_t k = loops_.back().lifetimeDepth; k < lifetimeStack_.size(); ++k) {
+        const std::string &exitedLife = lifetimeStack_[k];
+        const bool isAuto = autoAwaitLifetimes_.contains(exitedLife);
+        for (auto &scope : state) {
+          for (auto &[name, local] : scope) {
+            if (isAuto) {
+              std::erase_if(local.asyncLoans, [&](const AsyncLoan &loan) {
+                return loan.loanLifetime == exitedLife;
+              });
+            } else {
+              for (const auto &loan : local.asyncLoans) {
+                if (loan.loanLifetime == exitedLife) {
+                  fail("active_async_loan",
+                       "cannot exit unmanaged lifetime `@" + exitedLife +
+                           "` via loop control while async loan on `" + name +
+                           "` is still active",
+                       statement.location);
+                }
+              }
+            }
+          }
+        }
+      }
       state.resize(loops_.back().depth);
       if (statement.kind == ast::StatementKind::Break) loops_.back().breaks.push_back(std::move(state));
       else loops_.back().continues.push_back(std::move(state));
@@ -565,7 +1125,7 @@ unsigned Validator::block(const ast::Statement &body, bool nested) {
     flow = (flow & ~Next) | exit;
   }
   if (nested) {
-    scopes_.pop_back();
+    popScope(scopeLifetime);
   }
   return flow;
 }
@@ -605,14 +1165,85 @@ void Validator::infer(const ast::TypeReference &pattern,
   }
 }
 
+ast::ValueType Validator::borrowBuiltin(const ast::Expression &expr) {
+  const std::string name = expr.name.str();
+  const bool isMut = (name == "mut_view");
+  if (expr.arguments.size() != 1) {
+    fail("call_arity", "`" + name + "` requires exactly one buffer or view argument",
+         expr.location);
+  }
+  const auto &arg = expr.arguments[0];
+  if (arg.kind != ast::ExpressionKind::Reference || arg.name.components.size() != 1) {
+    fail("invalid_borrow_target",
+         "`" + name + "` requires a local buffer or view variable", arg.location);
+  }
+  Local &target = lookup(arg);
+  if (target.type.ownership == ast::OwnershipQualifier::None ||
+      !target.type.lifetime.has_value()) {
+    fail("borrow_requires_lifetime",
+         "`" + name + "` requires a lifetime-bound owned buffer or view",
+         arg.location);
+  }
+  if (isMut && target.type.ownership == ast::OwnershipQualifier::View) {
+    fail("mut_view_of_immutable_view",
+         "cannot create `mut_view` from an immutable `view` `" + arg.name.str() + "`",
+         expr.location);
+  }
+  const std::string rootName = rootBorrowedLocal(arg.name.str());
+  checkBorrowConflict(rootName, isMut, expr.location);
+
+  ast::ValueType result;
+  result.location = expr.location;
+  result.ownership = isMut ? ast::OwnershipQualifier::MutView
+                           : ast::OwnershipQualifier::View;
+  result.lifetime = target.type.lifetime;
+  result.reference = target.type.reference;
+  const std::string baseName = target.type.reference.name.str();
+  if (baseName == "gpu::buffer") {
+    result.reference.name.components = {"gpu", "span"};
+  } else if (baseName == "host::buffer") {
+    result.reference.name.components = {"host", "span"};
+  } else if (baseName == "tpu::hbm_buffer") {
+    result.reference.name.components = {"tpu", "hbm_span"};
+  } else if (baseName == "tpu::vmem_tile") {
+    result.reference.name.components = {"tpu", "vmem_span"};
+  }
+
+  analysis_.expressions[&arg].type = target.type;
+  auto &info = analysis_.expressions[&expr];
+  info.type = result;
+  info.calleeKind = "borrow_view";
+  info.calleeName = name;
+  info.borrowSource = rootName;
+  info.isMutableBorrow = isMut;
+  info.lifetimeName = result.lifetime;
+  if (collectingCallBorrows_) {
+    activeCallBorrows_.push_back(
+        CallBorrowRecord{rootName, isMut, *result.lifetime, expr.location});
+  }
+  return result;
+}
+
 ast::ValueType Validator::call(const ast::Expression &expr) {
   const auto name = expr.name.str();
+  if (name == "resume") {
+    fail("resume_outside_handler",
+         "`resume(...)` is only allowed inside a handler `op` clause",
+         expr.location);
+  }
+  if (name == "view" || name == "mut_view")
+    return borrowBuiltin(expr);
+  if (name == "tpu::alloc_hbm" || name == "tpu::alloc_vmem" ||
+      name == "tpu::enqueue_dma" || name == "tpu::wait_dma")
+    return tpuBuiltin(expr);
   if (name.starts_with("channel::send::") || name.starts_with("channel::recv::"))
     return channelBuiltin(expr);
   if (name.starts_with("gpu::launch::") || name == "gpu::alloc" || name == "gpu::free" ||
-      name == "gpu::upload" || name == "gpu::download" || name == "gpu::wait" ||
-      name == "host::alloc" || name == "host::free" || name == "host::load" ||
-      name == "host::store" || name == "host::print_f32") return hostBuiltin(expr);
+      name == "gpu::upload" || name == "gpu::download" ||
+      name == "gpu::upload_async" || name == "gpu::download_async" ||
+      name == "gpu::wait" || name == "host::alloc" || name == "host::free" ||
+      name == "host::load" || name == "host::store" || name == "host::print_f32")
+    return hostBuiltin(expr);
   if (expr.name.str() == "gpu::global_id" || expr.name.str() == "gpu::thread_id" ||
       expr.name.str() == "gpu::block_id" || expr.name.str() == "gpu::block_dim" ||
       expr.name.str() == "gpu::barrier" || expr.name.str() == "gpu::warp_barrier" ||
@@ -647,22 +1278,64 @@ ast::ValueType Validator::call(const ast::Expression &expr) {
     fail("execution_context_mismatch", "procedure call changes execution context", expr.location);
   }
   requireEffects(callee.effects, expr.location);
+
+  std::unordered_map<std::string, std::string> lifeBindings;
   for (std::size_t index = 0; index < expr.arguments.size(); ++index) {
-    const auto &arg = expr.arguments[index];
     const auto &parameter = callee.parameters[index];
-    if (parameter.isContextEvidence) {
-      contextArgument(arg);
-    } else {
-      const auto type = expression(arg);
-      match(arg, type, parameter.type);
+    if (parameter.isLifetimeEvidence) {
+      lifeBindings[parameter.name] = lifetimeArgument(expr.arguments[index]);
     }
   }
+  for (const auto &clause : callee.outlivesClauses) {
+    const std::string actualLonger = lifeBindings.at(clause.longer);
+    const std::string actualShorter = lifeBindings.at(clause.shorter);
+    if (!outlives(actualLonger, actualShorter)) {
+      fail("outlives_constraint_unsatisfied",
+           "call to `" + callee.name.str() + "` requires `@" + actualLonger +
+               " outlives @" + actualShorter + "`",
+           expr.location);
+    }
+  }
+  auto substLifetime = [&](ast::ValueType valueType) {
+    if (valueType.lifetime) {
+      if (auto it = lifeBindings.find(*valueType.lifetime); it != lifeBindings.end()) {
+        valueType.lifetime = it->second;
+      }
+    }
+    return valueType;
+  };
+
+  const bool prevCollecting = collectingCallBorrows_;
+  auto prevBorrows = std::move(activeCallBorrows_);
+  collectingCallBorrows_ = true;
+  activeCallBorrows_.clear();
+  try {
+    for (std::size_t index = 0; index < expr.arguments.size(); ++index) {
+      const auto &arg = expr.arguments[index];
+      const auto &parameter = callee.parameters[index];
+      if (parameter.isContextEvidence) {
+        contextArgument(arg);
+      } else if (parameter.isLifetimeEvidence) {
+        continue;
+      } else {
+        const auto type = expression(arg);
+        match(arg, type, substLifetime(parameter.type));
+      }
+    }
+  } catch (...) {
+    collectingCallBorrows_ = prevCollecting;
+    activeCallBorrows_ = std::move(prevBorrows);
+    throw;
+  }
+  collectingCallBorrows_ = prevCollecting;
+  activeCallBorrows_ = std::move(prevBorrows);
+
   auto &info = analysis_.expressions[&expr];
   info.calleeName = callee.name.str();
   info.calleeKind = stageOwner == stagePipelines_.end() ? "procedure" : "stage";
   info.context = calleeContext;
   info.effects = callee.effects;
-  return callee.resultType;
+  return substLifetime(callee.resultType);
 }
 
 ast::ValueType Validator::gpuBuiltin(const ast::Expression &expr) {
@@ -685,8 +1358,16 @@ ast::ValueType Validator::gpuBuiltin(const ast::Expression &expr) {
     requireEffects(effects, expr.location);
   } else if (!indexQuery) {
     const auto span = expression(expr.arguments[1]);
-    if (span.str() != "gpu::span<f32>" && span.str() != "gpu::shared_span<f32>")
+    const std::string baseRef = span.reference.str();
+    const bool validGpuSpan =
+        (baseRef == "gpu::span<f32>" || baseRef == "gpu::shared_span<f32>") &&
+        (span.ownership == ast::OwnershipQualifier::None ||
+         span.ownership == ast::OwnershipQualifier::View ||
+         span.ownership == ast::OwnershipQualifier::MutView);
+    if (!validGpuSpan)
       fail("type_mismatch", "GPU memory intrinsics require gpu::span<f32> or gpu::shared_span<f32>", expr.arguments[1].location);
+    if (name == "gpu::store" && span.ownership == ast::OwnershipQualifier::View)
+      fail("write_to_immutable_view", "cannot `gpu::store` through an immutable `view`", expr.arguments[1].location);
     match(expr.arguments[2], expression(expr.arguments[2]), simpleType("index", expr.location));
     if (name == "gpu::store") match(expr.arguments[3], expression(expr.arguments[3]), simpleType("f32", expr.location));
     effects.push_back(simpleType(name == "gpu::load" ? "gpu_load" : "gpu_store", expr.location).reference);
@@ -728,7 +1409,7 @@ ast::ValueType Validator::hostBuiltin(const ast::Expression &expr) {
       grant.arguments = {simpleType(selected->identifier, expr.location).reference};
       inputs = {index, index};
       for (const auto &parameter : found->second.declaration->parameters)
-        if (!parameter.isContextEvidence) inputs.push_back(parameter.type);
+        if (!parameter.isCompileTimeEvidence()) inputs.push_back(parameter.type);
     } else {
       const auto pipeIt = std::find_if(
           module_.pipelines.begin(), module_.pipelines.end(),
@@ -821,22 +1502,218 @@ ast::ValueType Validator::hostBuiltin(const ast::Expression &expr) {
       }
     }
   } else if (name == "host::alloc" || name == "gpu::alloc") {
+    if (name == "gpu::alloc") grant.name.components = {"gpu_alloc"};
+    if (expr.arguments.size() == 3 &&
+        expr.arguments[1].kind == ast::ExpressionKind::ContextReference) {
+      const std::string life = lifetimeArgument(expr.arguments[1]);
+      match(expr.arguments[2], expression(expr.arguments[2]), index);
+      requireCapabilities({grant}, context_, expr.location);
+      requireEffects({grant}, expr.location);
+      ast::ValueType bufType = simpleType("buffer", expr.location);
+      bufType.ownership = ast::OwnershipQualifier::Own;
+      bufType.lifetime = life;
+      bufType.reference.name.components = {
+          name == "host::alloc" ? "host" : "gpu", "buffer"};
+      bufType.reference.arguments = {real.reference};
+      auto &info = analysis_.expressions[&expr];
+      info.context = context_;
+      info.calleeKind = "alloc_buffer";
+      info.calleeName = name;
+      info.effects = {grant};
+      info.lifetimeName = life;
+      return bufType;
+    }
     inputs = {index};
     result = name == "host::alloc" ? hostSpan : gpuSpan;
-    if (name == "gpu::alloc") grant.name.components = {"gpu_alloc"};
   } else if (name == "host::free" || name == "gpu::free") {
     inputs = {name == "host::free" ? hostSpan : gpuSpan};
     if (name == "gpu::free") grant.name.components = {"gpu_free"};
   } else if (name == "host::load") {
-    inputs = {hostSpan, index}; result = real;
+    if (expr.arguments.size() != 3)
+      fail("call_arity", "wrong argument count for `host::load`", expr.location);
+    const auto spanType = expression(expr.arguments[1]);
+    if (spanType.reference.str() != "host::span<f32>" ||
+        spanType.ownership == ast::OwnershipQualifier::Own)
+      fail("type_mismatch", "expected `host::span<f32>` or `view`/`mut_view` thereof",
+           expr.arguments[1].location);
+    match(expr.arguments[2], expression(expr.arguments[2]), index);
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "host_builtin";
+    info.calleeName = name;
+    info.effects = {grant};
+    return real;
   } else if (name == "host::store") {
-    inputs = {hostSpan, index, real};
+    if (expr.arguments.size() != 4)
+      fail("call_arity", "wrong argument count for `host::store`", expr.location);
+    const auto spanType = expression(expr.arguments[1]);
+    if (spanType.reference.str() != "host::span<f32>" ||
+        spanType.ownership == ast::OwnershipQualifier::Own)
+      fail("type_mismatch", "expected `host::span<f32>` or `mut_view` thereof",
+           expr.arguments[1].location);
+    if (spanType.ownership == ast::OwnershipQualifier::View)
+      fail("write_to_immutable_view", "cannot `host::store` through an immutable `view`",
+           expr.arguments[1].location);
+    match(expr.arguments[2], expression(expr.arguments[2]), index);
+    match(expr.arguments[3], expression(expr.arguments[3]), real);
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "host_builtin";
+    info.calleeName = name;
+    info.effects = {grant};
+    return result;
   } else if (name == "host::print_f32") {
     inputs = {real}; grant.name.components = {"host_io"};
   } else if (name == "gpu::upload" || name == "gpu::download") {
     inputs = {gpuSpan, hostSpan}; grant.name.components = {"gpu_copy"};
+  } else if (name == "gpu::upload_async" || name == "gpu::download_async") {
+    grant.name.components = {"gpu_copy"};
+    if (expr.arguments.size() != 4)
+      fail("call_arity",
+           "`" + name + "` requires `(@cx, @exec; dst, src)` arguments",
+           expr.location);
+    const std::string loanLife = lifetimeArgument(expr.arguments[1]);
+    const bool prevCollecting = collectingCallBorrows_;
+    auto prevBorrows = std::move(activeCallBorrows_);
+    collectingCallBorrows_ = true;
+    activeCallBorrows_.clear();
+    std::vector<CallBorrowRecord> recorded;
+    try {
+      const auto a1 = expression(expr.arguments[2]);
+      const auto a2 = expression(expr.arguments[3]);
+      if (name == "gpu::upload_async") {
+        if (a1.ownership != ast::OwnershipQualifier::MutView ||
+            a1.reference.str() != "gpu::span<f32>" || !a1.lifetime)
+          fail("type_mismatch", "`gpu::upload_async` destination must be `mut_view(@life) gpu::span<f32>`",
+               expr.arguments[2].location);
+        if (!isBorrowQualifier(a2.ownership) ||
+            a2.reference.str() != "host::span<f32>" || !a2.lifetime)
+          fail("type_mismatch", "`gpu::upload_async` source must be `view(@life) host::span<f32>`",
+               expr.arguments[3].location);
+      } else {
+        if (!isBorrowQualifier(a1.ownership) ||
+            a1.reference.str() != "gpu::span<f32>" || !a1.lifetime)
+          fail("type_mismatch", "`gpu::download_async` source must be `view(@life) gpu::span<f32>`",
+               expr.arguments[2].location);
+        if (a2.ownership != ast::OwnershipQualifier::MutView ||
+            a2.reference.str() != "host::span<f32>" || !a2.lifetime)
+          fail("type_mismatch", "`gpu::download_async` destination must be `mut_view(@life) host::span<f32>`",
+               expr.arguments[3].location);
+      }
+      // Also record loans when passing pre-bound view variables directly.
+      auto addDirectVarLoan = [&](const ast::Expression &argExpr,
+                                  const ast::ValueType &argTy, bool isMut) {
+        if (argExpr.kind == ast::ExpressionKind::Reference && argTy.lifetime) {
+          const std::string rootName = rootBorrowedLocal(argExpr.name.str());
+          activeCallBorrows_.push_back(
+              CallBorrowRecord{rootName, isMut, *argTy.lifetime, argExpr.location});
+        }
+      };
+      addDirectVarLoan(expr.arguments[2], a1, name == "gpu::upload_async");
+      addDirectVarLoan(expr.arguments[3], a2, name == "gpu::download_async");
+      recorded = std::move(activeCallBorrows_);
+    } catch (...) {
+      collectingCallBorrows_ = prevCollecting;
+      activeCallBorrows_ = std::move(prevBorrows);
+      throw;
+    }
+    collectingCallBorrows_ = prevCollecting;
+    activeCallBorrows_ = std::move(prevBorrows);
+    acquireAsyncLoans(loanLife, recorded);
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "loan_acquire";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.loanLifetime = loanLife;
+    for (const auto &r : recorded) info.loanedBuffers.push_back(r.rootLocal);
+    return result;
   } else if (name == "gpu::wait") {
     grant.name.components = {"gpu_await"};
+    if (expr.arguments.size() == 2) {
+      const std::string loanLife = lifetimeArgument(expr.arguments[1]);
+      releaseAsyncLoans(loanLife);
+      requireCapabilities({grant}, context_, expr.location);
+      requireEffects({grant}, expr.location);
+      auto &info = analysis_.expressions[&expr];
+      info.context = context_;
+      info.calleeKind = "loan_release";
+      info.calleeName = name;
+      info.effects = {grant};
+      info.loanLifetime = loanLife;
+      return result;
+    }
+    releaseAsyncLoans("");
+  }
+  if (name.starts_with("gpu::launch::") && expr.arguments.size() >= 2 &&
+      expr.arguments[1].kind == ast::ExpressionKind::ContextReference) {
+    const std::string loanLife = lifetimeArgument(expr.arguments[1]);
+    if (expr.arguments.size() != inputs.size() + 2)
+      fail("call_arity", "wrong argument count for `" + name + "`", expr.location);
+    const bool prevCollecting = collectingCallBorrows_;
+    auto prevBorrows = std::move(activeCallBorrows_);
+    collectingCallBorrows_ = true;
+    activeCallBorrows_.clear();
+    std::vector<CallBorrowRecord> recorded;
+    try {
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto &argExpr = expr.arguments[i + 2];
+        const auto actual = expression(argExpr);
+        const auto &expected = inputs[i];
+        if (isBorrowQualifier(actual.ownership) && actual.lifetime &&
+            expected.ownership == ast::OwnershipQualifier::None &&
+            actual.reference.str() == expected.reference.str()) {
+          if (argExpr.kind == ast::ExpressionKind::Reference) {
+            const std::string rootName = rootBorrowedLocal(argExpr.name.str());
+            activeCallBorrows_.push_back(CallBorrowRecord{
+                rootName, actual.ownership == ast::OwnershipQualifier::MutView,
+                *actual.lifetime, argExpr.location});
+          }
+          analysis_.expressions.at(&argExpr).type = actual;
+        } else if (isBorrowQualifier(actual.ownership) && actual.lifetime &&
+                   isBorrowQualifier(expected.ownership)) {
+          if (actual.ownership != expected.ownership ||
+              actual.reference.str() != expected.reference.str()) {
+            fail("type_mismatch",
+                 "expected `" + expected.str() + "`, found `" + actual.str() + "`",
+                 argExpr.location);
+          }
+          if (argExpr.kind == ast::ExpressionKind::Reference) {
+            const std::string rootName = rootBorrowedLocal(argExpr.name.str());
+            activeCallBorrows_.push_back(CallBorrowRecord{
+                rootName, actual.ownership == ast::OwnershipQualifier::MutView,
+                *actual.lifetime, argExpr.location});
+          }
+          analysis_.expressions.at(&argExpr).type = actual;
+        } else {
+          match(argExpr, actual, expected);
+        }
+      }
+      recorded = std::move(activeCallBorrows_);
+    } catch (...) {
+      collectingCallBorrows_ = prevCollecting;
+      activeCallBorrows_ = std::move(prevBorrows);
+      throw;
+    }
+    collectingCallBorrows_ = prevCollecting;
+    activeCallBorrows_ = std::move(prevBorrows);
+    acquireAsyncLoans(loanLife, recorded);
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "loan_acquire";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.loanLifetime = loanLife;
+    for (const auto &r : recorded) info.loanedBuffers.push_back(r.rootLocal);
+    return result;
   }
   if (expr.arguments.size() != inputs.size() + 1)
     fail("call_arity", "wrong argument count for `" + name + "`", expr.location);
@@ -849,6 +1726,116 @@ ast::ValueType Validator::hostBuiltin(const ast::Expression &expr) {
   info.calleeKind = "host_builtin";
   info.calleeName = name;
   info.effects = {grant};
+  return result;
+}
+
+ast::ValueType Validator::tpuBuiltin(const ast::Expression &expr) {
+  const auto name = expr.name.str();
+  if (expr.arguments.size() < 2)
+    fail("call_arity", "TPU intrinsic `" + name + "` requires `@cx` and `@life`",
+         expr.location);
+  contextArgument(expr.arguments[0]);
+  if (!context_ || context_->name.components.empty() ||
+      context_->name.components.front() != "Tpu" ||
+      context_->name.components.back() == "Loop")
+    fail("tpu_execution_context", "TPU intrinsics require a `Tpu::` execution context",
+         expr.location);
+  const std::string life = lifetimeArgument(expr.arguments[1]);
+  const auto index = simpleType("index", expr.location);
+  const auto bf16 = simpleType("bf16", expr.location);
+  auto result = simpleType("void", expr.location);
+  if (name == "tpu::alloc_hbm" || name == "tpu::alloc_vmem") {
+    if (expr.arguments.size() != 3)
+      fail("call_arity", "`" + name + "` requires `(@cx, @mem; count)`", expr.location);
+    match(expr.arguments[2], expression(expr.arguments[2]), index);
+    ast::ValueType bufType = simpleType("buffer", expr.location);
+    bufType.ownership = ast::OwnershipQualifier::Own;
+    bufType.lifetime = life;
+    bufType.reference.name.components = {
+        "tpu", name == "tpu::alloc_hbm" ? "hbm_buffer" : "vmem_tile"};
+    bufType.reference.arguments = {bf16.reference};
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "alloc_buffer";
+    info.calleeName = name;
+    info.lifetimeName = life;
+    return bufType;
+  }
+  if (name == "tpu::enqueue_dma") {
+    if (expr.arguments.size() != 4)
+      fail("call_arity", "`tpu::enqueue_dma` requires `(@cx, @exec; src, dst)`",
+           expr.location);
+    ast::TypeReference grant = simpleType("dma_copy", expr.location).reference;
+    ast::TypeReference hbmSpace = simpleType("hbm", expr.location).reference;
+    hbmSpace.name.components = {"tpu", "hbm"};
+    ast::TypeReference vmemSpace = simpleType("vmem", expr.location).reference;
+    vmemSpace.name.components = {"tpu", "vmem"};
+    grant.arguments = {hbmSpace, vmemSpace};
+
+    const bool prevCollecting = collectingCallBorrows_;
+    auto prevBorrows = std::move(activeCallBorrows_);
+    collectingCallBorrows_ = true;
+    activeCallBorrows_.clear();
+    std::vector<CallBorrowRecord> recorded;
+    try {
+      const auto srcTy = expression(expr.arguments[2]);
+      const auto dstTy = expression(expr.arguments[3]);
+      if (!isBorrowQualifier(srcTy.ownership) || !srcTy.lifetime ||
+          srcTy.reference.name.str() != "tpu::hbm_span")
+        fail("type_mismatch",
+             "`tpu::enqueue_dma` source must be `view(@life) tpu::hbm_span<...>`",
+             expr.arguments[2].location);
+      if (dstTy.ownership != ast::OwnershipQualifier::MutView || !dstTy.lifetime ||
+          dstTy.reference.name.str() != "tpu::vmem_span")
+        fail("type_mismatch",
+             "`tpu::enqueue_dma` destination must be `mut_view(@life) tpu::vmem_span<...>`",
+             expr.arguments[3].location);
+      if (expr.arguments[2].kind == ast::ExpressionKind::Reference) {
+        activeCallBorrows_.push_back(CallBorrowRecord{
+            rootBorrowedLocal(expr.arguments[2].name.str()), false,
+            *srcTy.lifetime, expr.arguments[2].location});
+      }
+      if (expr.arguments[3].kind == ast::ExpressionKind::Reference) {
+        activeCallBorrows_.push_back(CallBorrowRecord{
+            rootBorrowedLocal(expr.arguments[3].name.str()), true,
+            *dstTy.lifetime, expr.arguments[3].location});
+      }
+      recorded = std::move(activeCallBorrows_);
+    } catch (...) {
+      collectingCallBorrows_ = prevCollecting;
+      activeCallBorrows_ = std::move(prevBorrows);
+      throw;
+    }
+    collectingCallBorrows_ = prevCollecting;
+    activeCallBorrows_ = std::move(prevBorrows);
+    acquireAsyncLoans(life, recorded);
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "loan_acquire";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.loanLifetime = life;
+    for (const auto &r : recorded) info.loanedBuffers.push_back(r.rootLocal);
+    return result;
+  }
+  // tpu::wait_dma(@cx, @exec)
+  if (expr.arguments.size() != 2)
+    fail("call_arity", "`tpu::wait_dma` requires `(@cx, @exec)`", expr.location);
+  ast::TypeReference grant = simpleType("await_completion", expr.location).reference;
+  ast::TypeReference localDma = simpleType("LocalDma", expr.location).reference;
+  localDma.name.components = {"tpu", "LocalDma"};
+  grant.arguments = {localDma};
+  releaseAsyncLoans(life);
+  requireCapabilities({grant}, context_, expr.location);
+  requireEffects({grant}, expr.location);
+  auto &info = analysis_.expressions[&expr];
+  info.context = context_;
+  info.calleeKind = "loan_release";
+  info.calleeName = name;
+  info.effects = {grant};
+  info.loanLifetime = life;
   return result;
 }
 
@@ -956,6 +1943,266 @@ ast::ValueType Validator::channelBuiltin(const ast::Expression &expr) {
   return result;
 }
 
+ast::ValueType Validator::performExpr(const ast::Expression &expr) {
+  if (expr.name.components.size() < 2) {
+    fail("invalid_perform_target",
+         "`perform` requires a qualified `Effect::operation` target",
+         expr.location);
+  }
+  const std::string opName = expr.name.components.back();
+  ast::QualifiedName effQName = expr.name;
+  effQName.components.pop_back();
+  const std::string targetName = effQName.str();
+
+  const ActiveHandlerFrame *activeFrame = nullptr;
+  for (auto it = handledEffects_.rbegin(); it != handledEffects_.rend(); ++it) {
+    if (it->alias == targetName || it->effect->name.str() == targetName) {
+      activeFrame = &*it;
+      break;
+    }
+  }
+
+  const ast::EffectDeclaration *effDecl = nullptr;
+  ast::TypeReference effRef;
+  effRef.location = expr.location;
+  Bindings genericBindings;
+  std::unordered_map<std::string, std::string> lifetimeBindings;
+
+  if (activeFrame) {
+    effDecl = activeFrame->effect;
+    effRef = activeFrame->handledEffectRef;
+    lifetimeBindings = activeFrame->lifetimeBindings;
+    for (std::size_t i = 0; i < effDecl->genericParameters.size() &&
+                            i < effRef.arguments.size(); ++i) {
+      genericBindings[effDecl->genericParameters[i].name] = effRef.arguments[i];
+    }
+  } else {
+    const auto it = effects_.find(targetName);
+    if (it == effects_.end()) {
+      fail("unknown_effect",
+           "unknown effect or handler alias `" + targetName + "` in `perform`",
+           expr.location);
+    }
+    effDecl = it->second;
+    effRef.name = effDecl->name;
+    // Check that this unhandled effect is declared in the enclosing signature's `!{...}` row!
+    bool declaredInRow = false;
+    for (const auto &declEff : current_->effects) {
+      if (declEff.name.str() == effDecl->name.str()) {
+        declaredInRow = true;
+        effRef = declEff;
+        for (std::size_t i = 0; i < effDecl->genericParameters.size() &&
+                                i < declEff.arguments.size(); ++i) {
+          genericBindings[effDecl->genericParameters[i].name] = declEff.arguments[i];
+        }
+        break;
+      }
+    }
+    if (!declaredInRow && !contextOnly_) {
+      fail("unhandled_effect",
+           "unhandled algebraic effect `" + effDecl->name.str() +
+               "` performed by `" + expr.name.str() +
+               "`; wrap in `handle ... with { ... }` or declare `" +
+               effDecl->name.str() + "` in `!{...}`",
+           expr.location);
+    }
+  }
+
+  const ast::EffectOperationDeclaration *opDecl = nullptr;
+  for (const auto &candidate : effDecl->operations) {
+    if (candidate.name == opName) {
+      opDecl = &candidate;
+      break;
+    }
+  }
+  if (!opDecl) {
+    fail("unknown_effect_operation",
+         "effect `" + effDecl->name.str() + "` has no operation `" + opName + "`",
+         expr.location);
+  }
+  if (!expr.typeArguments.empty() &&
+      expr.typeArguments.size() != opDecl->genericParameters.size()) {
+    fail("type_arity",
+         "wrong generic type argument count for `perform " + expr.name.str() + "`",
+         expr.location);
+  }
+  for (std::size_t i = 0; i < expr.typeArguments.size(); ++i) {
+    genericBindings[opDecl->genericParameters[i].name] = expr.typeArguments[i];
+  }
+  if (expr.arguments.size() != opDecl->parameters.size()) {
+    fail("call_arity",
+         "wrong argument count for `perform " + expr.name.str() + "`",
+         expr.location);
+  }
+
+  auto resolveType = [&](const ast::ValueType &pattern) {
+    ast::ValueType out = pattern;
+    out.location = expr.location;
+    out.reference = substitute(pattern.reference, genericBindings);
+    if (out.lifetime) {
+      if (auto lIt = lifetimeBindings.find(*out.lifetime);
+          lIt != lifetimeBindings.end()) {
+        out.lifetime = lIt->second;
+      }
+    }
+    // Normalize canonical `buffer<T, space>` to concrete buffer types when space is known.
+    if (out.reference.name.str() == "buffer" && out.reference.arguments.size() == 2) {
+      const std::string sp = out.reference.arguments[1].str();
+      if (sp == "gpu::global" || sp == "gpu") {
+        out.reference.name.components = {"gpu", "buffer"};
+        out.reference.arguments.pop_back();
+      } else if (sp == "host" || sp == "host::memory") {
+        out.reference.name.components = {"host", "buffer"};
+        out.reference.arguments.pop_back();
+      } else if (sp == "tpu::hbm") {
+        out.reference.name.components = {"tpu", "hbm_buffer"};
+        out.reference.arguments.pop_back();
+      } else if (sp == "tpu::vmem") {
+        out.reference.name.components = {"tpu", "vmem_tile"};
+        out.reference.arguments.pop_back();
+      }
+    }
+    return out;
+  };
+
+  for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
+    const ast::ValueType actual = expression(expr.arguments[i]);
+    const ast::ValueType expected = resolveType(opDecl->parameters[i].type);
+    if (expected.reference.name.str() != "Type") {
+      match(expr.arguments[i], actual, expected);
+    }
+  }
+
+  const ast::ValueType result = resolveType(opDecl->resultType);
+  auto &info = analysis_.expressions[&expr];
+  info.context = context_;
+  info.calleeKind = "perform";
+  info.calleeName = effDecl->name.str() + "::" + opName;
+  info.effects = {effRef};
+  info.lifetimeName = result.lifetime;
+  return result;
+}
+
+unsigned Validator::handleStmt(const ast::Statement &statement) {
+  if (statement.handlerBindings.empty()) {
+    fail("empty_handle_with",
+         "`handle ... with { ... }` requires at least one handler binding",
+         statement.location);
+  }
+  const bool hasLifetime = !statement.lifetimeName.empty();
+  const std::string &life = statement.lifetimeName;
+  if (hasLifetime) {
+    if (life == "cx") {
+      fail("invalid_lifetime_name", "handle lifetime cannot be named `@cx`",
+           statement.location);
+    }
+    if (!declaredLifetimes_.insert(life).second) {
+      fail("duplicate_lifetime", "duplicate lifetime `@" + life + "`",
+           statement.location);
+    }
+    lifetimeStack_.push_back(life);
+  }
+
+  const std::size_t savedFrames = handledEffects_.size();
+  std::unordered_set<std::string> seenAliases;
+  unsigned exit = Next;
+  try {
+    for (const ast::HandlerBinding &binding : statement.handlerBindings) {
+      if (!seenAliases.insert(binding.effectAlias).second) {
+        fail("duplicate_handler_binding",
+             "duplicate handler binding for `" + binding.effectAlias + "`",
+             binding.location);
+      }
+      const auto hIt = handlers_.find(binding.handlerName.str());
+      if (hIt == handlers_.end()) {
+        fail("unknown_handler",
+             "unknown handler `" + binding.handlerName.str() + "`",
+             binding.location);
+      }
+      const ast::HandlerDeclaration &handler = *hIt->second;
+      if (binding.arguments.size() != handler.parameters.size()) {
+        fail("call_arity",
+             "wrong argument count for handler `" + handler.name.str() + "`",
+             binding.location);
+      }
+      std::unordered_map<std::string, std::string> paramLifetimes;
+      for (std::size_t i = 0; i < handler.parameters.size(); ++i) {
+        const auto &param = handler.parameters[i];
+        const auto &arg = binding.arguments[i];
+        if (param.isLifetimeEvidence) {
+          paramLifetimes[param.name] = lifetimeArgument(arg);
+        } else if (param.isContextEvidence) {
+          const auto *cx = contextArgument(arg);
+          const std::string reqName = param.type.reference.name.str();
+          if (reqName != cx->identifier && reqName != cx->name.str() &&
+              reqName != "Context") {
+            fail("execution_context_mismatch",
+                 "handler `" + handler.name.str() + "` requires context `" +
+                     reqName + "`, got `" + cx->identifier + "`",
+                 arg.location);
+          }
+        } else {
+          match(arg, expression(arg), param.type);
+        }
+      }
+      for (const auto &clause : handler.outlivesClauses) {
+        const std::string &l = paramLifetimes.at(clause.longer);
+        const std::string &s = paramLifetimes.at(clause.shorter);
+        if (!outlives(l, s)) {
+          fail("lifetime_mismatch",
+               "handler `" + handler.name.str() + "` requires `@" + l +
+                   " outlives @" + s + "`",
+               binding.location);
+        }
+      }
+      for (const auto &clause : handler.allowsClauses) {
+        requireCapabilities(clause.capabilities, context_, binding.location);
+        requireEffects(clause.capabilities, binding.location);
+      }
+
+      const auto effIt = effects_.find(handler.handledEffect.name.str());
+      if (effIt == effects_.end()) {
+        fail("unknown_effect",
+             "handler `" + handler.name.str() + "` handles unknown effect `" +
+                 handler.handledEffect.name.str() + "`",
+             binding.location);
+      }
+      const ast::EffectDeclaration *effDecl = effIt->second;
+      ActiveHandlerFrame frame;
+      frame.alias = binding.effectAlias;
+      frame.effect = effDecl;
+      frame.handledEffectRef = handler.handledEffect;
+      for (std::size_t i = 0; i < effDecl->lifetimeParameters.size() &&
+                              i < handler.handledLifetimes.size(); ++i) {
+        const std::string &handlerLifeParam = handler.handledLifetimes[i];
+        if (auto pIt = paramLifetimes.find(handlerLifeParam);
+            pIt != paramLifetimes.end()) {
+          frame.lifetimeBindings[effDecl->lifetimeParameters[i].name] = pIt->second;
+        }
+      }
+      handledEffects_.push_back(std::move(frame));
+    }
+
+    const std::optional<std::string> optLife =
+        hasLifetime ? std::optional<std::string>(life) : std::nullopt;
+    exit = block(statement.statements.at(0), true, optLife);
+  } catch (...) {
+    handledEffects_.resize(savedFrames);
+    if (hasLifetime) {
+      lifetimeStack_.pop_back();
+      declaredLifetimes_.erase(life);
+    }
+    throw;
+  }
+
+  handledEffects_.resize(savedFrames);
+  if (hasLifetime) {
+    lifetimeStack_.pop_back();
+    declaredLifetimes_.erase(life);
+  }
+  return exit;
+}
+
 ast::ValueType Validator::transitionCall(const ast::Expression &expr,
                                          const Transition &operation) {
   const auto &transition = *operation.declaration;
@@ -979,6 +2226,10 @@ ast::ValueType Validator::transitionCall(const ast::Expression &expr,
   for (std::size_t index = 0; index < expr.arguments.size(); ++index) {
     const auto &arg = expr.arguments[index];
     const auto &parameter = transition.parameters[index];
+    if (parameter.isLifetimeEvidence) {
+      lifetimeArgument(arg);
+      continue;
+    }
     if (parameter.isContextEvidence) {
       if (parameter.name == "self" || parameter.type.ownership == ast::OwnershipQualifier::Own) {
         fail("invalid_context_argument", "context evidence cannot be an owned resource", arg.location);
@@ -1029,7 +2280,7 @@ ast::ValueType Validator::transitionCall(const ast::Expression &expr,
   };
   for (std::size_t index = 0; index < transition.parameters.size(); ++index) {
     const auto &parameter = transition.parameters[index];
-    if (!parameter.isContextEvidence && parameter.name != "self") {
+    if (!parameter.isCompileTimeEvidence() && parameter.name != "self") {
       auto pattern = parameter.type.reference;
       if (isResourceState(pattern)) {
         pattern.name.components = resource.name.components;
@@ -1073,7 +2324,7 @@ ast::ValueType Validator::transitionCall(const ast::Expression &expr,
   };
   for (std::size_t index = 0; index < transition.parameters.size(); ++index) {
     const auto &parameter = transition.parameters[index];
-    if (parameter.isContextEvidence) {
+    if (parameter.isCompileTimeEvidence()) {
       continue;
     }
     auto expected = parameter.type;
@@ -1155,16 +2406,29 @@ void validateValueType(const ast::Module &module, const ast::ValueType &type,
       fail("unknown_protocol_state", "unknown endpoint state `" + stateName + "`", type.location);
     return;
   }
+  if (name == "Lifetime")
+    fail("runtime_lifetime_value", "lifetime evidence cannot be a runtime value", type.location);
+  if (std::any_of(module.effects.begin(), module.effects.end(),
+                  [&](const auto &eff) { return eff.name.str() == name; }) ||
+      std::any_of(module.handlers.begin(), module.handlers.end(),
+                  [&](const auto &h) { return h.name.str() == name; }))
+    fail("escaping_handler_capability",
+         "effect or handler capability `" + name +
+             "` is second-class and cannot be used as a runtime value, field, or return type",
+         type.location);
   if (declaredContext(name) || name == "Context" ||
       std::any_of(module.contexts.begin(), module.contexts.end(),
                   [&](const auto &cx) { return cx.name.str() == name; }))
     fail("runtime_context_value", "context evidence cannot be a runtime value", type.location);
   if (name == "void") {
-    if (!allowVoid || type.ownership == ast::OwnershipQualifier::Own || !reference.arguments.empty())
+    if (!allowVoid || type.ownership != ast::OwnershipQualifier::None ||
+        type.lifetime.has_value() || !reference.arguments.empty())
       fail("invalid_void_type", "`void` is only an unowned callable return type", type.location);
     return;
   }
   if (name == "bool" || isInteger(name) || isFloating(name)) {
+    if (type.lifetime.has_value() || isBorrowQualifier(type.ownership))
+      fail("lifetime_on_scalar", "scalar type `" + name + "` cannot carry a lifetime or view qualifier", type.location);
     if (!reference.arguments.empty()) fail("type_arity", "scalar types do not take generic arguments", type.location);
     return;
   }
@@ -1173,9 +2437,25 @@ void validateValueType(const ast::Module &module, const ast::ValueType &type,
       fail("type_arity", "wrong generic arity for `" + name + "`", type.location);
     return;
   }
+  if (name == "gpu::buffer" || name == "host::buffer" ||
+      name == "tpu::hbm_buffer" || name == "tpu::vmem_tile") {
+    if (type.ownership != ast::OwnershipQualifier::Own)
+      fail("buffer_not_owned", "buffer type `" + name + "` requires `own` or `own(@life)`", type.location);
+    if (reference.arguments.size() != 1)
+      fail("type_arity", "buffer type `" + name + "` requires one element type argument", type.location);
+    return;
+  }
+  if (name == "tpu::hbm_span" || name == "tpu::vmem_span") {
+    if (!isBorrowQualifier(type.ownership) || !type.lifetime.has_value())
+      fail("span_requires_view", "TPU span type `" + name + "` requires `view(@life)` or `mut_view(@life)`", type.location);
+    if (reference.arguments.size() != 1)
+      fail("type_arity", "TPU span type `" + name + "` requires one element type argument", type.location);
+    return;
+  }
   if (name == "gpu::span" || name == "gpu::shared_span" || name == "host::span") {
-    if (type.ownership != ast::OwnershipQualifier::None || reference.arguments.size() != 1 || reference.arguments[0].str() != "f32")
-      fail("span_type", "executable spans support unowned f32 elements only", type.location);
+    if (type.ownership == ast::OwnershipQualifier::Own ||
+        reference.arguments.size() != 1 || reference.arguments[0].str() != "f32")
+      fail("span_type", "executable spans support unowned or view/mut_view f32 elements only", type.location);
     return;
   }
   fail("unknown_value_type", "unknown value type `" + reference.str() + "`", type.location);

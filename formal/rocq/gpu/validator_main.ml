@@ -282,6 +282,76 @@ let parse_full_witness = function
         fgw_translation = parse_translation trans }
   | _ -> failwith "invalid metreon_gpu_witness_v1 top-level form"
 
+let parse_own_state s =
+  match as_atom s with
+  | "unborn" -> OSUnborn
+  | "live" -> OSLive
+  | "moved" -> OSMoved
+  | "freed" -> OSFreed
+  | "maybe" -> OSMaybeLive
+  | x -> failwith ("unknown own_state: " ^ x)
+
+let parse_own_entry = function
+  | List [aid; st] -> (as_int aid, parse_own_state st)
+  | _ -> failwith "invalid own_env entry"
+
+let parse_loan_entry = function
+  | List [aid; life] -> (as_int aid, as_int life)
+  | _ -> failwith "invalid loan entry"
+
+let parse_slab_decl = function
+  | List [Atom "slab"; sid; peak; budget] ->
+      { sd_id = as_int sid;
+        sd_peak = as_int peak;
+        sd_max_budget = as_opt_int budget }
+  | _ -> failwith "invalid slab declaration"
+
+let parse_slice_decl = function
+  | List [Atom "slice"; sid; parent; off; sz] ->
+      { sl_id = as_int sid;
+        sl_parent = as_int parent;
+        sl_offset = as_int off;
+        sl_size = as_int sz }
+  | _ -> failwith "invalid slice declaration"
+
+let parse_mem_event = function
+  | List [Atom "alloc"; aid] -> MEAlloc (as_int aid)
+  | List [Atom "use"; aid] -> MEUse (as_int aid)
+  | List [Atom "move"; aid] -> MEMove (as_int aid)
+  | List [Atom "free"; aid] -> MEFree (as_int aid)
+  | List [Atom "cond_free"; aid] -> MECondFree (as_int aid)
+  | List [Atom "loan_acq"; aid; life] -> MELoanAcq (as_int aid, as_int life)
+  | List [Atom "loan_rel"; life] -> MELoanRel (as_int life)
+  | List [Atom "slice_active"; List sids] -> MESliceActive (List.map as_int sids)
+  | _ -> failwith "invalid mem_event"
+
+let parse_block_cert = function
+  | List [Atom "block"; bid; List in_own; List in_loans; List evs; List succs; is_ret] ->
+      { bc_id = as_int bid;
+        bc_in_own = List.map parse_own_entry in_own;
+        bc_in_loans = List.map parse_loan_entry in_loans;
+        bc_events = List.map parse_mem_event evs;
+        bc_succs = List.map as_int succs;
+        bc_is_return = as_bool is_ret }
+  | _ -> failwith "invalid block certificate"
+
+let parse_func_mem_cert = function
+  | List [Atom "function"; entry; List init_live;
+          List [Atom "slabs"; List slabs];
+          List [Atom "slices"; List slices];
+          List [Atom "blocks"; List blocks]] ->
+      { fmc_entry = as_int entry;
+        fmc_init_live = List.map as_int init_live;
+        fmc_slabs = List.map parse_slab_decl slabs;
+        fmc_slices = List.map parse_slice_decl slices;
+        fmc_blocks = List.map parse_block_cert blocks }
+  | _ -> failwith "invalid function memory certificate"
+
+let parse_memory_witness = function
+  | List [Atom "metreon_memory_witness_v1"; List funcs] ->
+      List.map parse_func_mem_cert funcs
+  | _ -> failwith "invalid metreon_memory_witness_v1 top-level form"
+
 let read_stdin () =
   let buf = Buffer.create 4096 in
   (try
@@ -312,14 +382,26 @@ let () =
     prerr_endline "error: trailing tokens after witness";
     exit 2
   );
-  let w = parse_full_witness sexp in
-  let ok_ctx = check_context_module w.fgw_context in
-  let ok_simt = check_simt_kernel w.fgw_simt in
-  let ok_drf = check_access_protocol w.fgw_accesses in
-  let ok_q = List.for_all validate_certificate w.fgw_queues in
-  let ok_tr = check_translation_witness w.fgw_translation in
-  let ok_all = validate_full_gpu_witness w in
-  Printf.printf "context=%b simt=%b drf=%b queues=%b translation=%b status=%s\n"
-    ok_ctx ok_simt ok_drf ok_q ok_tr
-    (if ok_all then "rocq-certified" else "rejected");
-  exit (if ok_all then 0 else 1)
+  match sexp with
+  | List (Atom "metreon_memory_witness_v1" :: _) ->
+      let mw = parse_memory_witness sexp in
+      let ok_slabs = check_memory_slabs mw in
+      let ok_slices = check_memory_slices mw in
+      let ok_cfg = check_memory_cfg mw in
+      let ok_all = check_memory_safety_witness mw in
+      Printf.printf "slabs=%b slices=%b cfg=%b status=%s\n"
+        ok_slabs ok_slices ok_cfg
+        (if ok_all then "rocq-certified" else "rejected");
+      exit (if ok_all then 0 else 1)
+  | _ ->
+      let w = parse_full_witness sexp in
+      let ok_ctx = check_context_module w.fgw_context in
+      let ok_simt = check_simt_kernel w.fgw_simt in
+      let ok_drf = check_access_protocol w.fgw_accesses in
+      let ok_q = List.for_all validate_certificate w.fgw_queues in
+      let ok_tr = check_translation_witness w.fgw_translation in
+      let ok_all = validate_full_gpu_witness w in
+      Printf.printf "context=%b simt=%b drf=%b queues=%b translation=%b status=%s\n"
+        ok_ctx ok_simt ok_drf ok_q ok_tr
+        (if ok_all then "rocq-certified" else "rejected");
+      exit (if ok_all then 0 else 1)

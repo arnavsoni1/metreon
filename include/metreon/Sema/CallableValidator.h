@@ -16,6 +16,12 @@ struct ExpressionInfo {
   std::string calleeName;
   bool isAwait = false;
   std::vector<ast::TypeReference> effects;
+  // Lifetime, borrow, and async-loan metadata resolved by Sema (MEM-0).
+  std::optional<std::string> lifetimeName;
+  std::optional<std::string> borrowSource;
+  bool isMutableBorrow = false;
+  std::optional<std::string> loanLifetime;
+  std::vector<std::string> loanedBuffers;
 };
 
 struct CallableAnalysis {

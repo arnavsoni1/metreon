@@ -14,9 +14,24 @@ def Metreon_ResourceType : TypeDef<Metreon_Dialect, "Resource"> {
 
 def Metreon_OwnedType : TypeDef<Metreon_Dialect, "Owned"> {
   let mnemonic = "owned";
-  let summary = "Ownership of a non-resource payload";
-  let parameters = (ins "::mlir::Type":$valueType);
-  let assemblyFormat = "`<` $valueType `>`";
+  let summary = "Ownership of a non-resource payload with optional compile-time lifetime";
+  let parameters = (ins "::mlir::Type":$valueType,
+                        OptionalParameter<"::mlir::StringAttr">:$lifetime);
+  let builders = [
+    TypeBuilder<(ins "::mlir::Type":$valueType), [{
+      return $_get($_ctxt, valueType, ::mlir::StringAttr{});
+    }]>
+  ];
+  let assemblyFormat = "`<` $valueType (`,` $lifetime^)? `>`";
+}
+
+def Metreon_ViewType : TypeDef<Metreon_Dialect, "View"> {
+  let mnemonic = "view";
+  let summary = "A lifetime-bound immutable or mutable borrow view";
+  let parameters = (ins "::mlir::Type":$valueType,
+                        "::mlir::StringAttr":$lifetime,
+                        "bool":$isMutable);
+  let assemblyFormat = "`<` $valueType `,` $lifetime `,` $isMutable `>`";
 }
 
 def Metreon_UnresolvedType : TypeDef<Metreon_Dialect, "Unresolved"> {

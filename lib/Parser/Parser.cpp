@@ -19,6 +19,14 @@ ast::Module Parser::parseModule() {
       module.pipelines.push_back(parsePipelineDeclaration());
       continue;
     }
+    if (current_.kind == lexer::TokenKind::Identifier && current_.text == "effect") {
+      module.effects.push_back(parseEffectDeclaration());
+      continue;
+    }
+    if (current_.kind == lexer::TokenKind::Identifier && current_.text == "handler") {
+      module.handlers.push_back(parseHandlerDeclaration());
+      continue;
+    }
     if (current_.kind == lexer::TokenKind::KeywordContext) {
       module.contexts.push_back(parseContextDeclaration());
       continue;
@@ -60,7 +68,7 @@ ast::CallableDeclaration Parser::parseCallableDeclaration(bool isKernel) {
   if (consume(lexer::TokenKind::Bang)) {
     declaration.effects = parseEffectSet();
   }
-  declaration.allowsClauses = parseAllowsClauses();
+  parseWhereClauses(declaration.allowsClauses, declaration.outlivesClauses);
   declaration.body = parseBlock();
   consume(lexer::TokenKind::Semicolon);
   return declaration;
@@ -100,6 +108,9 @@ ast::Statement Parser::parseStatement() {
     return statement;
   }
   if (consume(lexer::TokenKind::KeywordReturn)) {
+    if (current_.kind == lexer::TokenKind::Identifier && current_.text == "handle") {
+      return parseHandleStatement(/*isReturnHandle=*/true);
+    }
     statement.kind = ast::StatementKind::Return;
     if (current_.kind != lexer::TokenKind::Semicolon) {
       statement.expression = parseExpression();
@@ -107,14 +118,53 @@ ast::Statement Parser::parseStatement() {
     expect(lexer::TokenKind::Semicolon, "`;` after return");
     return statement;
   }
+  if (current_.kind == lexer::TokenKind::Identifier && current_.text == "handle") {
+    return parseHandleStatement(/*isReturnHandle=*/false);
+  }
+  if (current_.kind == lexer::TokenKind::Identifier && current_.text == "perform") {
+    statement.kind = ast::StatementKind::Call;
+    statement.expression = parsePerformExpression();
+    expect(lexer::TokenKind::Semicolon, "`;` after perform statement");
+    return statement;
+  }
 
   const bool isConstant = consume(lexer::TokenKind::KeywordConst);
   ast::ValueType type;
   type.location = current_.location;
   const bool isOwned = consume(lexer::TokenKind::KeywordOwn);
-  type.ownership = isOwned ? ast::OwnershipQualifier::Own
-                           : ast::OwnershipQualifier::None;
+  if (isOwned) {
+    type.ownership = ast::OwnershipQualifier::Own;
+    type.lifetime = parseOptionalLifetimeArg();
+  } else {
+    type.ownership = ast::OwnershipQualifier::None;
+  }
   ast::QualifiedName name = parseQualifiedName();
+  if (!isConstant && !isOwned && name.components.size() == 1 &&
+      name.components.front() == "lifetime" &&
+      current_.kind == lexer::TokenKind::At) {
+    advance();
+    const lexer::Token life =
+        expect(lexer::TokenKind::Identifier, "a lifetime name after `@`");
+    statement.kind = ast::StatementKind::LifetimeScope;
+    statement.lifetimeName = life.text;
+    statement.autoAwait = false;
+    statement.statements.push_back(parseBlock());
+    return statement;
+  }
+  if (!isConstant && !isOwned && name.str() == "gpu::scope" &&
+      current_.kind == lexer::TokenKind::LeftParen) {
+    advance(); // consume `(`
+    statement.expression = parseExpression();
+    expect(lexer::TokenKind::RightParen, "`)` after `gpu::scope` context argument");
+    expect(lexer::TokenKind::At, "`@name` lifetime identifier after `gpu::scope(@cx)`");
+    const lexer::Token life =
+        expect(lexer::TokenKind::Identifier, "a lifetime name after `@`");
+    statement.kind = ast::StatementKind::LifetimeScope;
+    statement.lifetimeName = life.text;
+    statement.autoAwait = true;
+    statement.statements.push_back(parseBlock());
+    return statement;
+  }
   if (!isConstant && !isOwned && consume(lexer::TokenKind::Equal)) {
     statement.kind = ast::StatementKind::Assignment;
     statement.variable.name = name.str();
@@ -123,6 +173,47 @@ ast::Statement Parser::parseStatement() {
     return statement;
   }
   if (!isConstant && !isOwned && current_.kind == lexer::TokenKind::LeftParen) {
+    const bool isBorrowWord =
+        name.components.size() == 1 &&
+        (name.components.front() == "view" ||
+         name.components.front() == "mut_view");
+    if (isBorrowWord) {
+      advance(); // consume `(`
+      if (consume(lexer::TokenKind::At)) {
+        const lexer::Token life = expect(
+            lexer::TokenKind::Identifier,
+            "a lifetime identifier after `@` in `" + name.components.front() +
+                "(@life)`");
+        expect(lexer::TokenKind::RightParen,
+               "`)` after lifetime qualifier");
+        type.ownership = name.components.front() == "view"
+                             ? ast::OwnershipQualifier::View
+                             : ast::OwnershipQualifier::MutView;
+        type.lifetime = life.text;
+        type.reference = parseTypeReference();
+        statement.kind = ast::StatementKind::Variable;
+        statement.variable =
+            parseVariableDeclaration(std::move(type), isConstant);
+        return statement;
+      }
+      // Otherwise it's a call statement `view(arg)` / `mut_view(arg)`.
+      ast::Expression callExpr;
+      callExpr.location = name.location;
+      callExpr.name = std::move(name);
+      callExpr.kind = ast::ExpressionKind::Call;
+      while (current_.kind != lexer::TokenKind::RightParen) {
+        callExpr.arguments.push_back(parseExpression());
+        if (!consume(lexer::TokenKind::Comma) &&
+            !consume(lexer::TokenKind::Semicolon)) {
+          break;
+        }
+      }
+      expect(lexer::TokenKind::RightParen, "`)` after call arguments");
+      statement.kind = ast::StatementKind::Call;
+      statement.expression = std::move(callExpr);
+      expect(lexer::TokenKind::Semicolon, "`;` after a call");
+      return statement;
+    }
     statement.kind = ast::StatementKind::Call;
     statement.expression = parseNamedExpression(std::move(name));
     expect(lexer::TokenKind::Semicolon, "`;` after a call");
@@ -280,6 +371,9 @@ ast::Expression Parser::parsePrimary() {
     expression.name = parseQualifiedName();
     return expression;
   }
+  if (current_.kind == lexer::TokenKind::Identifier && current_.text == "perform") {
+    return parsePerformExpression();
+  }
   if (current_.kind == lexer::TokenKind::Identifier && current_.text != "infinity") {
     return parseNamedExpression(parseQualifiedName());
   }
@@ -307,15 +401,82 @@ ast::Expression Parser::parseNamedExpression(ast::QualifiedName name) {
 
 std::vector<ast::AllowsClause> Parser::parseAllowsClauses() {
   std::vector<ast::AllowsClause> clauses;
-  while (consume(lexer::TokenKind::KeywordWhere)) {
-    ast::AllowsClause clause;
-    clause.location = current_.location;
-    clause.context = parseTypeReference();
-    expect(lexer::TokenKind::KeywordAllows, "`allows` in a where clause");
-    clause.capabilities = parseEffectSet();
-    clauses.push_back(std::move(clause));
-  }
+  std::vector<ast::OutlivesClause> ignoredOutlives;
+  parseWhereClauses(clauses, ignoredOutlives);
   return clauses;
+}
+
+void Parser::parseWhereClauses(std::vector<ast::AllowsClause> &allows,
+                               std::vector<ast::OutlivesClause> &outlives) {
+  while (consume(lexer::TokenKind::KeywordWhere)) {
+    while (true) {
+      if (consume(lexer::TokenKind::At)) {
+        const SourceLocation loc = current_.location;
+        const lexer::Token longer =
+            expect(lexer::TokenKind::Identifier,
+                   "a lifetime identifier after `@` in a where clause");
+        expectWord("outlives");
+        expect(lexer::TokenKind::At,
+               "`@` before the target lifetime in an outlives clause");
+        const lexer::Token shorter =
+            expect(lexer::TokenKind::Identifier,
+                   "a target lifetime identifier after `@`");
+        outlives.push_back(ast::OutlivesClause{longer.text, shorter.text, loc});
+      } else {
+        ast::AllowsClause clause;
+        clause.location = current_.location;
+        clause.context = parseTypeReference();
+        expect(lexer::TokenKind::KeywordAllows, "`allows` in a where clause");
+        clause.capabilities = parseEffectSet();
+        allows.push_back(std::move(clause));
+      }
+      if (!consume(lexer::TokenKind::Comma)) {
+        break;
+      }
+    }
+  }
+}
+
+std::optional<std::string> Parser::parseOptionalLifetimeArg() {
+  if (!consume(lexer::TokenKind::LeftParen)) {
+    return std::nullopt;
+  }
+  if (!consume(lexer::TokenKind::At)) {
+    fail("parse.expected_lifetime_at",
+         "lifetime qualifier must begin with `@`, e.g. `own(@mem)`");
+  }
+  const lexer::Token life =
+      expect(lexer::TokenKind::Identifier, "a lifetime name after `@`");
+  expect(lexer::TokenKind::RightParen, "`)` after lifetime qualifier");
+  return life.text;
+}
+
+std::vector<ast::TransitionParameter> Parser::parseLifetimeParameters() {
+  std::vector<ast::TransitionParameter> lifetimes;
+  if (current_.kind == lexer::TokenKind::RightParen) {
+    fail("parse.empty_lifetime_parameters",
+         "lifetime parameter lists cannot be empty");
+  }
+  while (current_.kind != lexer::TokenKind::RightParen) {
+    expect(lexer::TokenKind::At, "`@` before a lifetime parameter name");
+    const lexer::Token name =
+        expect(lexer::TokenKind::Identifier, "a lifetime parameter name");
+    expect(lexer::TokenKind::Colon, "`:` after the lifetime parameter name");
+    ast::ValueType type = parseValueType();
+    if (type.ownership != ast::OwnershipQualifier::None ||
+        !type.reference.arguments.empty() ||
+        type.reference.name.str() != "Lifetime") {
+      fail("parse.expected_lifetime_constraint",
+           "resource lifetime parameters must have type `Lifetime`");
+    }
+    lifetimes.push_back(ast::TransitionParameter{
+        name.text, std::move(type), false, true, name.location});
+    if (!consume(lexer::TokenKind::Comma)) {
+      break;
+    }
+  }
+  expect(lexer::TokenKind::RightParen, "`)` after lifetime parameters");
+  return lifetimes;
 }
 
 ast::LiteralInitializer Parser::parseLiteralInitializer() {
@@ -355,6 +516,288 @@ ast::LiteralInitializer Parser::parseLiteralInitializer() {
 
   fail("parse.expected_literal_initializer",
        "expected an integer, floating-point, boolean, or infinity literal");
+}
+
+ast::EffectOperationDeclaration Parser::parseEffectOperationDeclaration() {
+  const lexer::Token opTok = expectWord("op");
+  ast::EffectOperationDeclaration opDecl;
+  opDecl.location = opTok.location;
+  opDecl.name = expect(lexer::TokenKind::Identifier, "an effect operation name").text;
+  if (consume(lexer::TokenKind::Less)) {
+    if (current_.kind == lexer::TokenKind::Greater) {
+      fail("parse.empty_generic_parameters", "generic parameter lists cannot be empty");
+    }
+    while (true) {
+      if (current_.kind == lexer::TokenKind::At) {
+        fail("parse.lifetime_in_angle_brackets",
+             "lifetimes cannot be declared inside `<...>`; declare `(@name: Lifetime)` outside angle brackets");
+      }
+      const lexer::Token gName =
+          expect(lexer::TokenKind::Identifier, "a generic parameter name");
+      ast::TypeReference constraint;
+      constraint.location = gName.location;
+      if (consume(lexer::TokenKind::Colon)) {
+        constraint = parseTypeReference();
+        if (constraint.arguments.empty() && constraint.name.str() == "Lifetime") {
+          fail("parse.lifetime_in_angle_brackets",
+               "lifetimes cannot be declared inside `<...>`; declare `(@" +
+                   gName.text + ": Lifetime)` outside angle brackets");
+        }
+      } else {
+        constraint.name = {{"Type"}, gName.location};
+      }
+      opDecl.genericParameters.push_back(
+          ast::ContextParameter{gName.text, std::move(constraint), gName.location});
+      if (!consume(lexer::TokenKind::Comma)) break;
+      if (current_.kind == lexer::TokenKind::Greater) {
+        fail("parse.trailing_generic_parameter_comma",
+             "generic parameter lists do not permit a trailing comma");
+      }
+    }
+    expect(lexer::TokenKind::Greater, "`>` after effect operation generic parameters");
+  }
+  expect(lexer::TokenKind::LeftParen, "`(` after effect operation name");
+  opDecl.parameters = parseTransitionParameters();
+  expect(lexer::TokenKind::RightParen, "`)` after effect operation parameters");
+  expect(lexer::TokenKind::Arrow, "`->` before effect operation return type");
+  opDecl.resultType = parseValueType();
+  expect(lexer::TokenKind::Semicolon, "`;` after effect operation declaration");
+  return opDecl;
+}
+
+ast::EffectDeclaration Parser::parseEffectDeclaration() {
+  const lexer::Token effTok = expectWord("effect");
+  ast::EffectDeclaration decl;
+  decl.location = effTok.location;
+  decl.name = parseQualifiedName();
+  if (consume(lexer::TokenKind::Less)) {
+    if (current_.kind == lexer::TokenKind::Greater) {
+      fail("parse.empty_generic_parameters", "generic parameter lists cannot be empty");
+    }
+    while (true) {
+      if (current_.kind == lexer::TokenKind::At) {
+        fail("parse.lifetime_in_angle_brackets",
+             "lifetimes cannot be declared inside `<...>`; declare `(@name: Lifetime)` outside angle brackets");
+      }
+      const lexer::Token gName =
+          expect(lexer::TokenKind::Identifier, "a generic parameter name");
+      ast::TypeReference constraint;
+      constraint.location = gName.location;
+      if (consume(lexer::TokenKind::Colon)) {
+        constraint = parseTypeReference();
+        if (constraint.arguments.empty() && constraint.name.str() == "Lifetime") {
+          fail("parse.lifetime_in_angle_brackets",
+               "lifetimes cannot be declared inside `<...>`; declare `(@" +
+                   gName.text + ": Lifetime)` outside angle brackets");
+        }
+      } else {
+        constraint.name = {{"Type"}, gName.location};
+      }
+      decl.genericParameters.push_back(
+          ast::ContextParameter{gName.text, std::move(constraint), gName.location});
+      if (!consume(lexer::TokenKind::Comma)) break;
+      if (current_.kind == lexer::TokenKind::Greater) {
+        fail("parse.trailing_generic_parameter_comma",
+             "generic parameter lists do not permit a trailing comma");
+      }
+    }
+    expect(lexer::TokenKind::Greater, "`>` after effect generic parameters");
+  }
+  if (consume(lexer::TokenKind::LeftParen)) {
+    decl.lifetimeParameters = parseLifetimeParameters();
+  }
+  expect(lexer::TokenKind::LeftBrace, "`{` before effect body");
+  while (current_.kind != lexer::TokenKind::RightBrace) {
+    if (current_.kind == lexer::TokenKind::EndOfFile) {
+      fail("parse.unterminated_effect", "expected `}` before the end of effect declaration");
+    }
+    decl.operations.push_back(parseEffectOperationDeclaration());
+  }
+  advance();
+  consume(lexer::TokenKind::Semicolon);
+  return decl;
+}
+
+ast::HandlerDeclaration Parser::parseHandlerDeclaration() {
+  const lexer::Token hTok = expectWord("handler");
+  ast::HandlerDeclaration decl;
+  decl.location = hTok.location;
+  decl.name = parseQualifiedName();
+  expect(lexer::TokenKind::LeftParen, "`(` after handler name");
+  decl.parameters = parseTransitionParameters();
+  expect(lexer::TokenKind::RightParen, "`)` after handler parameters");
+  expectWord("handles");
+  decl.handledEffect = parseTypeReference();
+  if (consume(lexer::TokenKind::LeftParen)) {
+    while (current_.kind != lexer::TokenKind::RightParen) {
+      expect(lexer::TokenKind::At, "`@` before handled lifetime argument");
+      decl.handledLifetimes.push_back(
+          expect(lexer::TokenKind::Identifier, "a lifetime name after `@`").text);
+      if (!consume(lexer::TokenKind::Comma)) break;
+    }
+    expect(lexer::TokenKind::RightParen, "`)` after handled effect lifetimes");
+  }
+  while (consumeWord("requires") || consume(lexer::TokenKind::KeywordWhere)) {
+    while (true) {
+      if (consume(lexer::TokenKind::At)) {
+        const SourceLocation loc = current_.location;
+        const lexer::Token ident =
+            expect(lexer::TokenKind::Identifier, "an identifier after `@` in handler clause");
+        if (consumeWord("outlives")) {
+          expect(lexer::TokenKind::At, "`@` before target lifetime in outlives clause");
+          const lexer::Token shorter =
+              expect(lexer::TokenKind::Identifier, "a target lifetime identifier after `@`");
+          decl.outlivesClauses.push_back(ast::OutlivesClause{ident.text, shorter.text, loc});
+        } else {
+          expect(lexer::TokenKind::KeywordAllows, "`allows` or `outlives` after `@" + ident.text + "`");
+          ast::AllowsClause clause;
+          clause.location = loc;
+          clause.context.location = loc;
+          clause.context.name = {{ident.text}, loc};
+          clause.capabilities = parseEffectSet();
+          decl.allowsClauses.push_back(std::move(clause));
+        }
+      } else {
+        ast::AllowsClause clause;
+        clause.location = current_.location;
+        clause.context = parseTypeReference();
+        expect(lexer::TokenKind::KeywordAllows, "`allows` in handler clause");
+        clause.capabilities = parseEffectSet();
+        decl.allowsClauses.push_back(std::move(clause));
+      }
+      if (!consume(lexer::TokenKind::Comma)) break;
+    }
+  }
+  expect(lexer::TokenKind::LeftBrace, "`{` before handler body");
+  while (current_.kind != lexer::TokenKind::RightBrace) {
+    if (current_.kind == lexer::TokenKind::EndOfFile) {
+      fail("parse.unterminated_handler", "expected `}` before the end of handler declaration");
+    }
+    if (current_.kind == lexer::TokenKind::Identifier && current_.text == "op") {
+      ast::HandlerOpClause opClause;
+      opClause.location = current_.location;
+      advance();
+      opClause.name = expect(lexer::TokenKind::Identifier, "an operation name after `op`").text;
+      if (consume(lexer::TokenKind::Less)) {
+        while (true) {
+          if (current_.kind == lexer::TokenKind::At) {
+            fail("parse.lifetime_in_angle_brackets",
+                 "lifetimes cannot be declared inside `<...>`");
+          }
+          const lexer::Token gName =
+              expect(lexer::TokenKind::Identifier, "a generic parameter name");
+          ast::TypeReference constraint;
+          constraint.location = gName.location;
+          if (consume(lexer::TokenKind::Colon)) {
+            constraint = parseTypeReference();
+          } else {
+            constraint.name = {{"Type"}, gName.location};
+          }
+          opClause.genericParameters.push_back(
+              ast::ContextParameter{gName.text, std::move(constraint), gName.location});
+          if (!consume(lexer::TokenKind::Comma)) break;
+        }
+        expect(lexer::TokenKind::Greater, "`>` after handler op generic parameters");
+      }
+      expect(lexer::TokenKind::LeftParen, "`(` after handler op name");
+      opClause.parameters = parseTransitionParameters();
+      expect(lexer::TokenKind::RightParen, "`)` after handler op parameters");
+      opClause.body = parseBlock();
+      decl.opClauses.push_back(std::move(opClause));
+      continue;
+    }
+    if (current_.kind == lexer::TokenKind::KeywordReturn) {
+      if (decl.returnClause) {
+        fail("parse.duplicate_handler_return", "handler cannot declare more than one `return` clause");
+      }
+      ast::HandlerReturnClause retClause;
+      retClause.location = current_.location;
+      advance();
+      expect(lexer::TokenKind::LeftParen, "`(` after `return` in handler finalizer");
+      retClause.parameterName =
+          expect(lexer::TokenKind::Identifier, "a result parameter name in handler `return(r)`").text;
+      expect(lexer::TokenKind::RightParen, "`)` after handler return parameter");
+      retClause.body = parseBlock();
+      decl.returnClause = std::move(retClause);
+      continue;
+    }
+    decl.setupStatements.push_back(parseStatement());
+  }
+  advance();
+  consume(lexer::TokenKind::Semicolon);
+  return decl;
+}
+
+ast::Statement Parser::parseHandleStatement(bool isReturnHandle) {
+  const lexer::Token hTok = expectWord("handle");
+  ast::Statement statement;
+  statement.kind = ast::StatementKind::Handle;
+  statement.location = hTok.location;
+  statement.isReturnHandle = isReturnHandle;
+  if (consumeWord("lifetime")) {
+    expect(lexer::TokenKind::At, "`@name` after `handle lifetime`");
+    statement.lifetimeName =
+        expect(lexer::TokenKind::Identifier, "a lifetime name after `@`").text;
+  }
+  statement.statements.push_back(parseBlock());
+  expectWord("with");
+  expect(lexer::TokenKind::LeftBrace, "`{` after `with` in handle expression");
+  while (current_.kind != lexer::TokenKind::RightBrace) {
+    if (current_.kind == lexer::TokenKind::EndOfFile) {
+      fail("parse.unterminated_handle_with", "expected `}` after `with` handler bindings");
+    }
+    ast::HandlerBinding binding;
+    binding.location = current_.location;
+    binding.effectAlias =
+        expect(lexer::TokenKind::Identifier, "an effect name or alias before `=>`").text;
+    expect(lexer::TokenKind::FatArrow, "`=>` between effect name and handler constructor");
+    binding.handlerName = parseQualifiedName();
+    expect(lexer::TokenKind::LeftParen, "`(` after handler name");
+    while (current_.kind != lexer::TokenKind::RightParen) {
+      binding.arguments.push_back(parseExpression());
+      if (!consume(lexer::TokenKind::Comma) && !consume(lexer::TokenKind::Semicolon)) {
+        break;
+      }
+    }
+    expect(lexer::TokenKind::RightParen, "`)` after handler arguments");
+    statement.handlerBindings.push_back(std::move(binding));
+    if (!consume(lexer::TokenKind::Comma)) break;
+  }
+  expect(lexer::TokenKind::RightBrace, "`}` after `with` handler bindings");
+  consume(lexer::TokenKind::Semicolon);
+  return statement;
+}
+
+ast::Expression Parser::parsePerformExpression() {
+  const lexer::Token pTok = expectWord("perform");
+  ast::Expression expr;
+  expr.kind = ast::ExpressionKind::Perform;
+  expr.location = pTok.location;
+  expr.name = parseQualifiedName();
+  if (expr.name.components.size() < 2) {
+    fail("parse.invalid_perform_target",
+         "`perform` requires a qualified `Effect::operation` target");
+  }
+  if (consume(lexer::TokenKind::Less)) {
+    while (true) {
+      if (current_.kind == lexer::TokenKind::At) {
+        fail("parse.lifetime_in_angle_brackets",
+             "lifetimes cannot be passed inside `<...>`");
+      }
+      expr.typeArguments.push_back(parseTypeReference());
+      if (!consume(lexer::TokenKind::Comma)) break;
+    }
+    expect(lexer::TokenKind::Greater, "`>` after `perform` type arguments");
+  }
+  expect(lexer::TokenKind::LeftParen, "`(` after `perform` operation name");
+  while (current_.kind != lexer::TokenKind::RightParen) {
+    expr.arguments.push_back(parseExpression());
+    if (!consume(lexer::TokenKind::Comma) && !consume(lexer::TokenKind::Semicolon)) {
+      break;
+    }
+  }
+  expect(lexer::TokenKind::RightParen, "`)` after `perform` arguments");
+  return expr;
 }
 
 ast::ContextDeclaration Parser::parseContextDeclaration() {
@@ -397,6 +840,9 @@ ast::ResourceDeclaration Parser::parseResourceDeclaration() {
 
   if (consume(lexer::TokenKind::Less)) {
     declaration.parameters = parseGenericParameters();
+  }
+  if (consume(lexer::TokenKind::LeftParen)) {
+    declaration.lifetimeParameters = parseLifetimeParameters();
   }
 
   expect(lexer::TokenKind::LeftBrace, "`{` before the resource body");
@@ -486,7 +932,7 @@ Parser::parseResourceTransitionDeclaration() {
     declaration.effects = parseEffectSet();
   }
 
-  declaration.allowsClauses = parseAllowsClauses();
+  parseWhereClauses(declaration.allowsClauses, declaration.outlivesClauses);
 
   expect(lexer::TokenKind::Semicolon, "`;` after the transition");
   return declaration;
@@ -524,6 +970,12 @@ ast::TypeReference Parser::parseTypeReference(ast::QualifiedName name) {
   }
 
   while (true) {
+    if (current_.kind == lexer::TokenKind::At) {
+      fail("parse.lifetime_in_angle_brackets",
+           "lifetimes cannot be placed inside `<...>`; declare `@name: "
+           "Lifetime` and attach via `own(@name)`, `view(@name)`, or "
+           "`mut_view(@name)`");
+    }
     reference.arguments.push_back(parseTypeReference());
     if (!consume(lexer::TokenKind::Comma)) {
       break;
@@ -542,6 +994,24 @@ ast::ValueType Parser::parseValueType() {
   type.location = current_.location;
   if (consume(lexer::TokenKind::KeywordOwn)) {
     type.ownership = ast::OwnershipQualifier::Own;
+    type.lifetime = parseOptionalLifetimeArg();
+    type.reference = parseTypeReference();
+    return type;
+  }
+  if (current_.kind == lexer::TokenKind::Identifier &&
+      (current_.text == "view" || current_.text == "mut_view")) {
+    ast::QualifiedName name = parseQualifiedName();
+    if (name.components.size() == 1 &&
+        current_.kind == lexer::TokenKind::LeftParen) {
+      type.ownership = name.components.front() == "view"
+                           ? ast::OwnershipQualifier::View
+                           : ast::OwnershipQualifier::MutView;
+      type.lifetime = parseOptionalLifetimeArg();
+      type.reference = parseTypeReference();
+      return type;
+    }
+    type.reference = parseTypeReference(std::move(name));
+    return type;
   }
   type.reference = parseTypeReference();
   return type;
@@ -602,11 +1072,22 @@ std::vector<ast::ContextParameter> Parser::parseGenericParameters() {
   }
 
   while (true) {
+    if (current_.kind == lexer::TokenKind::At) {
+      fail("parse.lifetime_in_angle_brackets",
+           "lifetimes cannot be declared inside `<...>`; declare `(@name: "
+           "Lifetime)` outside angle brackets");
+    }
     const lexer::Token name =
         expect(lexer::TokenKind::Identifier, "a generic parameter name");
     expect(lexer::TokenKind::Colon, "`:` after the generic parameter name");
+    ast::TypeReference constraint = parseTypeReference();
+    if (constraint.arguments.empty() && constraint.name.str() == "Lifetime") {
+      fail("parse.lifetime_in_angle_brackets",
+           "lifetimes cannot be declared inside `<...>`; declare `(@" +
+               name.text + ": Lifetime)` outside angle brackets");
+    }
     parameters.push_back(
-        ast::ContextParameter{name.text, parseTypeReference(), name.location});
+        ast::ContextParameter{name.text, std::move(constraint), name.location});
 
     if (!consume(lexer::TokenKind::Comma)) {
       break;
@@ -660,13 +1141,20 @@ std::vector<ast::ResourceField> Parser::parseResourceFields() {
 std::vector<ast::TransitionParameter> Parser::parseTransitionParameters() {
   std::vector<ast::TransitionParameter> parameters;
   while (current_.kind != lexer::TokenKind::RightParen) {
-    const bool isContextEvidence = consume(lexer::TokenKind::At);
+    const bool isAtEvidence = consume(lexer::TokenKind::At);
     const lexer::Token name =
         expect(lexer::TokenKind::Identifier, "a transition parameter name");
     expect(lexer::TokenKind::Colon,
            "`:` after the transition parameter name");
+    ast::ValueType paramType = parseValueType();
+    const bool isLifetime =
+        isAtEvidence &&
+        paramType.ownership == ast::OwnershipQualifier::None &&
+        paramType.reference.arguments.empty() &&
+        paramType.reference.name.str() == "Lifetime";
     parameters.push_back(ast::TransitionParameter{
-        name.text, parseValueType(), isContextEvidence, name.location});
+        name.text, std::move(paramType), isAtEvidence && !isLifetime,
+        isLifetime, name.location});
 
     if (!consume(lexer::TokenKind::Comma) &&
         !consume(lexer::TokenKind::Semicolon)) {

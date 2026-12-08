@@ -1,5 +1,6 @@
 (* Metreon GPU Certification Axiom Audit — every theorem must be Closed under the global context *)
 From Metreon.protocol Require Import BoundedQueueValidator.
+From Metreon.memory Require Import MemorySafetyValidator.
 From Metreon.gpu Require Import
   ContextTypestate
   SIMTUniformity
@@ -37,3 +38,13 @@ Print Assumptions TranslationValidation.rocdl_sext32_corrupts_high_bit.
 Print Assumptions TranslationValidation.rocdl_private_as5_disjoint.
 Print Assumptions TranslationValidation.expanded_memref_abi_count.
 Print Assumptions TranslationValidation.check_translation_witness_sound.
+
+Print Assumptions MemorySafetyValidator.slice_disjoint_no_shared_byte.
+Print Assumptions MemorySafetyValidator.slice_in_bounds_sound.
+Print Assumptions MemorySafetyValidator.step_free_rejects_active_loan.
+Print Assumptions MemorySafetyValidator.step_cond_free_rejects_active_loan.
+Print Assumptions MemorySafetyValidator.step_free_rejects_double_free.
+Print Assumptions MemorySafetyValidator.step_use_rejects_freed.
+Print Assumptions MemorySafetyValidator.step_alloc_rejects_overwrite_leak.
+Print Assumptions MemorySafetyValidator.return_rejects_live_leak.
+Print Assumptions MemorySafetyValidator.check_memory_safety_witness_sound.

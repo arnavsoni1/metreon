@@ -26,6 +26,14 @@ public:
   void run(const Module &module) const;
 };
 
+// EFF-1: Statically monomorphizes and inlines Class 1 tail-resumptive handlers
+// (including cross-procedure effect-polymorphic helpers) to zero-overhead direct
+// GraphIR across Host, GPU, TPU, and FPGA callables.
+class HandlerSpecializationPass {
+public:
+  void run(Module &module) const;
+};
+
 void runDefaultPipeline(Module &module);
 
 } // namespace metreon::graphir::passes

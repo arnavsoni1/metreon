@@ -158,8 +158,21 @@ enum class CallableOperationKind {
   IteratorInit, IteratorHasNext, IteratorValue, IteratorAdvance,
   ChannelSend, ChannelReceive, Offer, FairChoice, ProgressMarker,
   AsyncIssue, AsyncWait,
+  LifetimeScope, Alloc, BorrowView, LoanAcquire, LoanRelease,
+  HandlerRegion, Perform, Resume,
   ResourceConstruct, ResourceFieldRead, ResourceFieldWrite, ResourceDrop,
   AccumulatorInit, AccumulatorUpdate, AccumulatorFinalize
+};
+
+struct HandlerBindingRecord {
+  std::string effectAlias;
+  std::string handlerName;
+  std::string handlerClass;
+  std::string handledEffect;
+  std::vector<CallableValueId> runtimeOperands;
+  std::map<std::string, std::string> lifetimeArgs;
+  ContextMetadataRef contextArg;
+  SourceLocation location;
 };
 
 struct CallableOperation {
@@ -175,6 +188,7 @@ struct CallableOperation {
   // Loop authority is metadata independent of the operation's execution context.
   std::vector<CallableOperation> condition{}, alternative{}, initialization{}, step{}, offerBranches{};
   ContextMetadataRef loopContext{};
+  std::vector<HandlerBindingRecord> handlerBindings{};
 };
 
 const char *callableOperationKindName(CallableOperationKind kind);
@@ -189,11 +203,21 @@ void walkCallableOperationsWithContext(
 bool hasStructuredControlFlow(const std::vector<CallableOperation> &body);
 
 struct CallableParameter {
-  // Context parameters have metadata identity, never a runtime value ID.
+  // Context and lifetime parameters have compile-time metadata identity,
+  // never a runtime value ID.
   std::optional<CallableValueId> id;
   std::string name;
   std::string type;
   ContextMetadataRef context;
+  SourceLocation location;
+  bool isLifetimeEvidence = false;
+};
+
+struct LoanEdge {
+  CallableValueId operation = 0;
+  std::string bufferName;
+  std::string lifetime;
+  bool isMutable = false;
   SourceLocation location;
 };
 
@@ -336,17 +360,22 @@ public:
   }
   std::optional<CallableValueId> addParameter(std::string name, std::string type,
                                             ContextMetadataRef context,
-                                            SourceLocation location);
+                                            SourceLocation location,
+                                            bool isLifetimeEvidence = false);
   CallableOperation makeOperation(CallableOperationKind kind, std::string name,
                                   SourceLocation location);
   void setBody(std::vector<CallableOperation> body) { body_ = std::move(body); }
+  void addLoanEdge(LoanEdge edge) { loanEdges_.push_back(std::move(edge)); }
 
   const std::string &name() const noexcept { return name_; }
   const SourceLocation &location() const noexcept { return location_; }
   const auto &attributes() const noexcept { return attributes_; }
+  auto &attributes() noexcept { return attributes_; }
   const ContextMetadataRef &context() const noexcept { return context_; }
   const auto &parameters() const noexcept { return parameters_; }
   const auto &body() const noexcept { return body_; }
+  auto &body() noexcept { return body_; }
+  const auto &loanEdges() const noexcept { return loanEdges_; }
 
 private:
   std::string name_;
@@ -355,6 +384,7 @@ private:
   ContextMetadataRef context_;
   std::vector<CallableParameter> parameters_;
   std::vector<CallableOperation> body_;
+  std::vector<LoanEdge> loanEdges_;
   CallableValueId nextValue_ = 0;
 };
 
@@ -393,6 +423,28 @@ struct ProtocolGraph {
   std::vector<ResourceMemberReference> members;
   SourceLocation location;
   std::vector<DefinitionReference> entryStates{};
+};
+
+struct HandlerOpGraph {
+  std::string name;
+  std::vector<CallableParameter> parameters;
+  std::vector<CallableOperation> body;
+  SourceLocation location;
+};
+
+struct HandlerGraph {
+  std::string name;
+  std::string handledEffect;
+  std::string handlerClass;
+  std::vector<std::string> handledLifetimes;
+  std::vector<CallableParameter> parameters;
+  std::vector<CallableOperation> setupBody;
+  std::vector<HandlerOpGraph> operations;
+  std::optional<std::string> returnParamName;
+  std::optional<CallableValueId> returnParamId;
+  std::vector<CallableOperation> returnBody;
+  CallableValueId nextValueId = 0;
+  SourceLocation location;
 };
 
 struct PipelineGraph {
@@ -444,6 +496,7 @@ public:
   ProtocolGraph &addProtocolGraph(std::string name, SourceLocation location);
   void setProtocolMembers(std::size_t index, std::vector<ResourceMemberReference> members);
   PipelineGraph &addPipelineGraph(PipelineGraph group);
+  HandlerGraph &addHandlerGraph(HandlerGraph handler);
 
   // This is the enforcement point future runtime lowerings must use before
   // consuming context evidence. Every runtime-oriented use is rejected.
@@ -484,6 +537,8 @@ public:
   const auto &protocolGraphs() const noexcept { return protocolGraphs_; }
   auto &protocolGraphs() noexcept { return protocolGraphs_; }
   const auto &pipelineGraphs() const noexcept { return pipelineGraphs_; }
+  const auto &handlerGraphs() const noexcept { return handlerGraphs_; }
+  auto &handlerGraphs() noexcept { return handlerGraphs_; }
   const std::string &sourceName() const noexcept { return sourceName_; }
 
   std::string print() const;
@@ -505,6 +560,7 @@ private:
   std::vector<CompositionDefinition> compositionDefinitions_;
   std::vector<ProtocolGraph> protocolGraphs_;
   std::vector<PipelineGraph> pipelineGraphs_;
+  std::vector<HandlerGraph> handlerGraphs_;
 };
 
 const char *definitionKindName(DefinitionKind kind);

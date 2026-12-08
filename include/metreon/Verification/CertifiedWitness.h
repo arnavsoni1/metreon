@@ -43,6 +43,12 @@ std::string exportCertifiedGPUWitness(
 RocqCertificationResult certifyGPUWitnessWithRocq(
     const std::string &witnessSexp);
 
+// Executes the compiled, zero-axiom extracted Rocq/OCaml validator
+// (`metreon-rocq-validator`) on a `metreon_memory_witness_v1` S-expression
+// covering elaborated drops, async loans, and static slab slice disjointness.
+RocqCertificationResult certifyMemoryWitnessWithRocq(
+    const std::string &witnessSexp);
+
 // Exports the GraphIR GPU witness and runs the extracted Rocq/OCaml validator.
 RocqCertificationResult certifyGPUWithRocq(
     const graphir::Module &module,

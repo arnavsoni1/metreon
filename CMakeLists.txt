@@ -53,6 +53,7 @@ set(METREON_ROCQ_VALIDATOR "${METREON_ROCQ_BIN}/metreon-rocq-validator")
 set(METREON_ROCQ_AUDIT_LOG "${METREON_ROCQ_BIN}/axiom_audit.log")
 set(METREON_ROCQ_VFILES
     "${METREON_ROCQ_SRC}/protocol/BoundedQueueValidator.v"
+    "${METREON_ROCQ_SRC}/memory/MemorySafetyValidator.v"
     "${METREON_ROCQ_SRC}/gpu/ContextTypestate.v"
     "${METREON_ROCQ_SRC}/gpu/SIMTUniformity.v"
     "${METREON_ROCQ_SRC}/gpu/MemoryAccessProtocol.v"
@@ -68,6 +69,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E remove_directory "${METREON_ROCQ_BIN}"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${METREON_ROCQ_SRC}" "${METREON_ROCQ_BIN}"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/protocol/BoundedQueueValidator.v"
+    COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/memory/MemorySafetyValidator.v"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/ContextTypestate.v"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/SIMTUniformity.v"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/MemoryAccessProtocol.v"
@@ -135,12 +137,14 @@ add_library(metreon_frontend
     lib/GraphIR/Passes/StateChainCollapse.cpp
     lib/GraphIR/Passes/ContextHoisting.cpp
     lib/GraphIR/Passes/FusionLegality.cpp
+    lib/GraphIR/Passes/HandlerSpecialization.cpp
     lib/Lexer/Lexer.cpp
     lib/Parser/Parser.cpp
     lib/Parser/CompositionParser.cpp
     lib/Sema/ContextValidator.cpp
     lib/Sema/CallableValidator.cpp
     lib/Sema/CompositionValidator.cpp
+    lib/Sema/EffectValidator.cpp
     lib/Verification/GPUProfile.cpp
     lib/Verification/GPUOwnershipAndLoans.cpp
     lib/Verification/GPUMemoryAccessProtocol.cpp
@@ -203,8 +207,16 @@ if(METREON_ENABLE_MLIR)
         MLIRGPUToROCDLTransforms MLIRROCDLToLLVMIRTranslation LLVM)
     metreon_enable_warnings(metreon_device_execution)
     add_dependencies(metreon_mlir metreon_device_execution)
+    add_library(metreon_drop_elaboration
+        lib/MLIR/DropElaboration.cpp
+        lib/MLIR/StaticArenaPlanner.cpp
+        lib/MLIR/MemorySafetyWitness.cpp)
+    target_link_libraries(metreon_drop_elaboration PUBLIC metreon_mlir_import
+        MLIRFuncDialect MLIRArithDialect MLIRControlFlowDialect MLIRMemRefDialect MLIRPass)
+    metreon_enable_warnings(metreon_drop_elaboration)
+    add_dependencies(metreon_mlir metreon_drop_elaboration)
     add_library(metreon_aot lib/MLIR/HostExecution.cpp lib/CodeGen/AOT.cpp)
-    target_link_libraries(metreon_aot PUBLIC metreon_device_execution)
+    target_link_libraries(metreon_aot PUBLIC metreon_device_execution metreon_drop_elaboration)
     target_include_directories(metreon_aot PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/include)
     metreon_enable_warnings(metreon_aot)
     add_dependencies(metreon_mlir metreon_aot)
@@ -265,6 +277,26 @@ if(BUILD_TESTING)
                 -DAMD_LINKER=${METREON_AMDGPU_LINKER}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/AMDGPUCliTests.cmake)
         endif()
+        add_executable(metreon_drop_elaboration_tests tests/DropElaborationTests.cpp)
+        target_link_libraries(metreon_drop_elaboration_tests PRIVATE metreon_aot MLIRParser)
+        metreon_enable_warnings(metreon_drop_elaboration_tests)
+        add_test(NAME metreon.mlir.drop_elaboration COMMAND metreon_drop_elaboration_tests)
+
+        add_executable(metreon_static_arena_tests tests/StaticArenaPlannerTests.cpp)
+        target_link_libraries(metreon_static_arena_tests PRIVATE metreon_aot MLIRParser)
+        metreon_enable_warnings(metreon_static_arena_tests)
+        add_test(NAME metreon.mlir.static_arena_planner COMMAND metreon_static_arena_tests)
+
+        add_executable(metreon_rocq_memory_witness_tests tests/RocqMemoryWitnessTests.cpp)
+        target_link_libraries(metreon_rocq_memory_witness_tests PRIVATE metreon_aot MLIRParser)
+        metreon_enable_warnings(metreon_rocq_memory_witness_tests)
+        add_test(NAME metreon.rocq.memory_safety_witness COMMAND metreon_rocq_memory_witness_tests)
+
+        add_executable(metreon_handler_specialization_tests tests/HandlerSpecializationTests.cpp)
+        target_link_libraries(metreon_handler_specialization_tests PRIVATE metreon_aot MLIRParser)
+        metreon_enable_warnings(metreon_handler_specialization_tests)
+        add_test(NAME metreon.eff.handler_specialization COMMAND metreon_handler_specialization_tests)
+
         add_executable(metreon_host_execution_tests tests/HostExecutionTests.cpp)
         target_link_libraries(metreon_host_execution_tests PRIVATE metreon_aot MLIRParser)
         metreon_enable_warnings(metreon_host_execution_tests)
@@ -293,6 +325,12 @@ if(BUILD_TESTING)
                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-tests/cuda-pipeline
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/AOTGPUPipelineExecutionTests.cmake)
             set_tests_properties(metreon.gpu.pipeline.execution PROPERTIES LABELS "gpu;cuda" TIMEOUT 120)
+            add_test(NAME metreon.gpu.lifetime.execution COMMAND ${CMAKE_COMMAND}
+                -DCOMPILER=$<TARGET_FILE:metreonc>
+                -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/LifetimeVectorScale.mtr
+                -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-tests/cuda-lifetime
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/AOTLifetimeExecutionTests.cmake)
+            set_tests_properties(metreon.gpu.lifetime.execution PROPERTIES LABELS "gpu;cuda" TIMEOUT 120)
         endif()
         add_executable(metreon_gpu_lowering_tests tests/GPULoweringTests.cpp)
         target_link_libraries(metreon_gpu_lowering_tests PRIVATE metreon_gpu_lowering MLIRParser)
@@ -578,6 +616,22 @@ if(BUILD_TESTING)
         COMMAND metreon_callable_tests ${CMAKE_CURRENT_SOURCE_DIR}/examples/procedures.mtr)
     metreon_add_graphir_cli_test(metreon.frontend.procedure.cli procedures
         "graphir.call.*CopySlot::complete.*callee_kind.*transition")
+
+    add_executable(metreon_lifetime_syntax_tests tests/LifetimeSyntaxTests.cpp)
+    if(METREON_ENABLE_MLIR)
+        target_link_libraries(metreon_lifetime_syntax_tests PRIVATE metreon_mlir_import)
+        target_compile_definitions(metreon_lifetime_syntax_tests PRIVATE METREON_ENABLE_MLIR=1)
+    else()
+        target_link_libraries(metreon_lifetime_syntax_tests PRIVATE metreon_frontend)
+        target_compile_definitions(metreon_lifetime_syntax_tests PRIVATE METREON_ENABLE_MLIR=0)
+    endif()
+    metreon_enable_warnings(metreon_lifetime_syntax_tests)
+    add_test(NAME metreon.frontend.lifetimes COMMAND metreon_lifetime_syntax_tests)
+
+    add_executable(metreon_effect_handler_tests tests/EffectHandlerTests.cpp)
+    target_link_libraries(metreon_effect_handler_tests PRIVATE metreon_frontend)
+    metreon_enable_warnings(metreon_effect_handler_tests)
+    add_test(NAME metreon.frontend.effect_handlers COMMAND metreon_effect_handler_tests)
 
     add_executable(metreon_frontend_tests tests/FrontendTests.cpp)
     target_link_libraries(metreon_frontend_tests PRIVATE metreon_frontend)

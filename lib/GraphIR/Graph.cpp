@@ -41,6 +41,14 @@ const char *callableOperationKindName(CallableOperationKind kind) {
   case CallableOperationKind::ProgressMarker: return "progress_marker";
   case CallableOperationKind::AsyncIssue: return "async_issue";
   case CallableOperationKind::AsyncWait: return "async_wait";
+  case CallableOperationKind::LifetimeScope: return "lifetime_scope";
+  case CallableOperationKind::Alloc: return "alloc";
+  case CallableOperationKind::BorrowView: return "borrow_view";
+  case CallableOperationKind::LoanAcquire: return "loan_acquire";
+  case CallableOperationKind::LoanRelease: return "loan_release";
+  case CallableOperationKind::HandlerRegion: return "handler_region";
+  case CallableOperationKind::Perform: return "perform";
+  case CallableOperationKind::Resume: return "resume";
   case CallableOperationKind::ResourceConstruct: return "state_construct";
   case CallableOperationKind::ResourceFieldRead: return "state_extract";
   case CallableOperationKind::ResourceFieldWrite: return "state_update";
@@ -246,7 +254,8 @@ Module::Module(Module &&other) noexcept
       stageGraphs_(std::move(other.stageGraphs_)),
       compositionDefinitions_(std::move(other.compositionDefinitions_)),
       protocolGraphs_(std::move(other.protocolGraphs_)),
-      pipelineGraphs_(std::move(other.pipelineGraphs_)) {
+      pipelineGraphs_(std::move(other.pipelineGraphs_)),
+      handlerGraphs_(std::move(other.handlerGraphs_)) {
   // Keep a moved-from module valid without letting it mint duplicate keys.
   other.sourceName_.clear();
   other.contexts_.clear();
@@ -261,6 +270,7 @@ Module::Module(Module &&other) noexcept
   other.compositionDefinitions_.clear();
   other.protocolGraphs_.clear();
   other.pipelineGraphs_.clear();
+  other.handlerGraphs_.clear();
   other.moduleIdentity_ = mintModuleIdentity();
 }
 
@@ -283,6 +293,7 @@ Module &Module::operator=(Module &&other) noexcept {
   compositionDefinitions_ = std::move(other.compositionDefinitions_);
   protocolGraphs_ = std::move(other.protocolGraphs_);
   pipelineGraphs_ = std::move(other.pipelineGraphs_);
+  handlerGraphs_ = std::move(other.handlerGraphs_);
   other.sourceName_.clear();
   other.contexts_.clear();
   other.nodes_.clear();
@@ -296,6 +307,7 @@ Module &Module::operator=(Module &&other) noexcept {
   other.compositionDefinitions_.clear();
   other.protocolGraphs_.clear();
   other.pipelineGraphs_.clear();
+  other.handlerGraphs_.clear();
   other.moduleIdentity_ = mintModuleIdentity();
   return *this;
 }
@@ -311,13 +323,13 @@ ResourceNodeId ResourceGraph::addState(
 
 std::optional<CallableValueId> CallableGraph::addParameter(
     std::string name, std::string type, ContextMetadataRef context,
-    SourceLocation location) {
+    SourceLocation location, bool isLifetimeEvidence) {
   std::optional<CallableValueId> id;
-  if (!context) {
+  if (!context && !isLifetimeEvidence) {
     id = nextValue_++;
   }
   parameters_.push_back({id, std::move(name), std::move(type),
-                         std::move(context), location});
+                         std::move(context), location, isLifetimeEvidence});
   return id;
 }
 
@@ -468,6 +480,11 @@ ProcedureGraph &Module::addProcedureGraph(std::string name,
   return procedureGraphs_.back();
 }
 
+HandlerGraph &Module::addHandlerGraph(HandlerGraph handler) {
+  handlerGraphs_.push_back(std::move(handler));
+  return handlerGraphs_.back();
+}
+
 std::string Module::print() const {
   std::ostringstream output;
   output << "graphir.module {\n";
@@ -567,6 +584,8 @@ std::string Module::print() const {
         output << "    ";
         if (parameter.id) {
           output << valuePrefix << *parameter.id << " = graphir.parameter ";
+        } else if (parameter.isLifetimeEvidence) {
+          output << "graphir.lifetime_parameter ";
         } else {
           output << "graphir.context_parameter ";
         }
@@ -582,10 +601,11 @@ std::string Module::print() const {
           output << std::string(indent, ' ');
           const bool isBlock = operation.kind == CallableOperationKind::Block;
           const bool isContextRegion = operation.kind == CallableOperationKind::ContextRegion;
+          const bool isLifetimeScope = operation.kind == CallableOperationKind::LifetimeScope;
           const bool isReturn = operation.kind == CallableOperationKind::Return;
           const auto type = operation.attributes.find("type");
           const bool isVoid = type != operation.attributes.end() && type->second == "void";
-          if (!isBlock && !isContextRegion && !isReturn && !isVoid) {
+          if (!isBlock && !isContextRegion && !isLifetimeScope && !isReturn && !isVoid) {
             output << valuePrefix << operation.id << " = ";
           }
           const char *operationName = callableOperationKindName(operation.kind);
@@ -611,7 +631,7 @@ std::string Module::print() const {
           output << " id(#" << prefix << index << "op" << operation.id << ')';
           printContext(operation.context);
           printLocation(operation.location);
-          if (isBlock || isContextRegion) {
+          if (isBlock || isContextRegion || isLifetimeScope) {
             output << " {\n";
             printBody(operation.body, indent + 2);
             output << std::string(indent, ' ') << "}\n";
@@ -759,6 +779,19 @@ std::string Module::print() const {
       }
 
       output << "    }\n";
+    }
+    output << "  }\n";
+  }
+
+  if (!handlerGraphs_.empty()) {
+    output << "\n  graphir.handlers {\n";
+    for (const HandlerGraph &handler : handlerGraphs_) {
+      output << "    graphir.handler @\"" << escapeString(handler.name)
+             << "\" handles(\"" << escapeString(handler.handledEffect)
+             << "\") class(\"" << escapeString(handler.handlerClass) << "\")";
+      output << " loc(\"" << escapeString(sourceName_) << "\":"
+             << handler.location.line << ':' << handler.location.column
+             << ")\n";
     }
     output << "  }\n";
   }

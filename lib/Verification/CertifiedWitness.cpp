@@ -825,6 +825,11 @@ RocqCertificationResult certifyGPUWitnessWithRocq(
   return res;
 }
 
+RocqCertificationResult certifyMemoryWitnessWithRocq(
+    const std::string &witnessSexp) {
+  return certifyGPUWitnessWithRocq(witnessSexp);
+}
+
 RocqCertificationResult certifyGPUWithRocq(
     const graphir::Module &module, const CertifiedWitnessOptions &options) {
   if (!module.pipelineGraphs().empty()) {

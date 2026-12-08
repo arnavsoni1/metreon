@@ -2,6 +2,7 @@
 #include "metreon/CodeGen/Toolchain.h"
 #include "metreon/MLIR/DeviceExecution.h"
 #include "metreon/MLIR/HostExecution.h"
+#include "metreon/MLIR/MemorySafetyWitness.h"
 #include "metreon/Verification/CertifiedWitness.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -197,7 +198,11 @@ public:
       : module(module), context(module.getContext()), builder(context), i32(builder.getInt32Ty()),
         i64(builder.getInt64Ty()), pointer(builder.getPtrTy()), voidType(builder.getVoidTy()), image(image), backend(backend) {}
   void emit(llvm::ArrayRef<HostABI> functions) {
-    if (llvm::any_of(functions, [](const auto &abi) { return abi.kind.starts_with("gpu::"); })) emitInitialization();
+    if (llvm::any_of(functions, [](const auto &abi) { return abi.kind.starts_with("gpu::"); })) {
+      emitInitialization();
+    } else if (llvm::any_of(functions, [](const auto &abi) { return abi.kind == "host::slab_slice"; })) {
+      emitCheck();
+    }
     for (const auto &abi : functions) {
       auto *function = module.getFunction(abi.symbol);
       if (!function || !function->isDeclaration()) throw std::runtime_error("missing generated host ABI declaration");
@@ -206,6 +211,28 @@ public:
       if (abi.kind == "host::print_f32") {
         builder.CreateCall(external("printf", i32, {pointer}, true),
             {builder.CreateGlobalStringPtr("%g\n"), builder.CreateFPExt(function->getArg(0), builder.getDoubleTy())});
+      } else if (abi.kind == "host::slab_slice") {
+        auto *slabOffset = function->getArg(2);
+        auto *slabSize = function->getArg(3);
+        auto *elemOffset = function->getArg(5);
+        auto *elemCount = function->getArg(6);
+        auto *inBounds = builder.CreateAnd(
+            builder.CreateAnd(builder.CreateICmpSGE(elemOffset, integer(0)),
+                              builder.CreateICmpSGE(elemCount, integer(0))),
+            builder.CreateAnd(builder.CreateICmpSLE(elemOffset, slabSize),
+                              builder.CreateICmpSLE(elemCount, builder.CreateSub(slabSize, elemOffset))));
+        require(inBounds, "host slab slice out of bounds");
+        auto *totalOffset = builder.CreateAdd(slabOffset, elemOffset);
+        auto *shifted = builder.CreateGEP(builder.getFloatTy(), function->getArg(1), totalOffset);
+        auto *type = llvm::cast<llvm::StructType>(function->getReturnType());
+        llvm::Value *result = llvm::UndefValue::get(type);
+        result = builder.CreateInsertValue(result, function->getArg(0), {0});
+        result = builder.CreateInsertValue(result, shifted, {1});
+        result = builder.CreateInsertValue(result, integer(0), {2});
+        result = builder.CreateInsertValue(result, elemCount, {3, 0});
+        result = builder.CreateInsertValue(result, integer(1), {4, 0});
+        builder.CreateRet(result);
+        continue;
       } else {
         builder.CreateCall(initialize);
         if (abi.kind == "gpu::alloc") {
@@ -222,6 +249,32 @@ public:
           result = builder.CreateInsertValue(result, address, {1});
           result = builder.CreateInsertValue(result, integer(0), {2});
           result = builder.CreateInsertValue(result, count, {3, 0});
+          result = builder.CreateInsertValue(result, integer(1), {4, 0});
+          builder.CreateRet(result);
+          continue;
+        }
+        if (abi.kind == "gpu::slab_slice") {
+          auto *slabOffset = function->getArg(2);
+          auto *slabSize = function->getArg(3);
+          auto *elemOffset = function->getArg(5);
+          auto *elemCount = function->getArg(6);
+          auto *inBounds = builder.CreateAnd(
+              builder.CreateAnd(builder.CreateICmpSGE(elemOffset, integer(0)),
+                                builder.CreateICmpSGE(elemCount, integer(0))),
+              builder.CreateAnd(builder.CreateICmpSLE(elemOffset, slabSize),
+                                builder.CreateICmpSLE(elemCount, builder.CreateSub(slabSize, elemOffset))));
+          require(inBounds, "GPU slab slice out of bounds");
+          auto *totalOffset = builder.CreateAdd(slabOffset, elemOffset);
+          auto *addr = builder.CreateAdd(
+              builder.CreatePtrToInt(function->getArg(1), i64),
+              builder.CreateMul(totalOffset, integer(4)));
+          auto *type = llvm::cast<llvm::StructType>(function->getReturnType());
+          auto *shifted = builder.CreateIntToPtr(addr, type->getElementType(1));
+          llvm::Value *result = llvm::UndefValue::get(type);
+          result = builder.CreateInsertValue(result, function->getArg(0), {0});
+          result = builder.CreateInsertValue(result, shifted, {1});
+          result = builder.CreateInsertValue(result, integer(0), {2});
+          result = builder.CreateInsertValue(result, elemCount, {3, 0});
           result = builder.CreateInsertValue(result, integer(1), {4, 0});
           builder.CreateRet(result);
           continue;
@@ -333,6 +386,9 @@ void emitExecutable(const graphir::Module &source, const AOTOptions &options) {
       deviceImage = read(work.path / "device.cubin");
     }
   }
+  // Mandatory pre-erasure zero-axiom Rocq certification of elaborated drops,
+  // async loans, and static slab slice disjointness before LLVM lowering.
+  requireRocqMemoryCertification(**host);
   auto abi = lowerHostExecution(**host);
   if (mlir::failed(abi)) throw std::runtime_error("host LLVM lowering failed");
   if (const auto *manifestKernels = manifest.getArray("kernels")) {

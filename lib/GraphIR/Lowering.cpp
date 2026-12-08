@@ -6,6 +6,7 @@
 #include "metreon/Basic/Diagnostic.h"
 #include "metreon/Sema/ContextValidator.h"
 #include "metreon/Sema/CallableValidator.h"
+#include "metreon/Sema/EffectValidator.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -99,6 +100,18 @@ std::string joinAllowsClauses(
   return output.str();
 }
 
+std::string joinOutlivesClauses(
+    const std::vector<ast::OutlivesClause> &clauses) {
+  std::ostringstream output;
+  for (std::size_t index = 0; index < clauses.size(); ++index) {
+    if (index != 0) {
+      output << "; ";
+    }
+    output << clauses[index].str();
+  }
+  return output.str();
+}
+
 bool isContextVariableReference(const ast::TypeReference &reference,
                                 const NodeMap &variables) {
   return reference.arguments.empty() && reference.name.components.size() == 1 &&
@@ -178,11 +191,15 @@ EdgeTarget getTransitionTarget(Module &graph,
 
 void lowerResources(const ast::Module &sourceModule, Module &module) {
   for (const ast::ResourceDeclaration &resource : sourceModule.resources) {
+    std::map<std::string, std::string> resAttrs = {
+        {"generic_arity", std::to_string(resource.parameters.size())},
+        {"generic_parameters", joinGenericParameters(resource.parameters)}};
+    if (!resource.lifetimeParameters.empty()) {
+      resAttrs.emplace("lifetime_parameters",
+                       joinTransitionParameters(resource.lifetimeParameters));
+    }
     ResourceGraph &graph = module.addResourceGraph(
-        resource.name.str(),
-        {{"generic_arity", std::to_string(resource.parameters.size())},
-         {"generic_parameters", joinGenericParameters(resource.parameters)}},
-        resource.location);
+        resource.name.str(), std::move(resAttrs), resource.location);
     ResourceStateMap states;
     std::unordered_map<std::string, std::string> accumulatorScopes;
     for (const ast::ResourceAccumulatorDeclaration &accumulator :
@@ -252,9 +269,12 @@ void lowerResources(const ast::Module &sourceModule, Module &module) {
 
 class CallableLowering {
 public:
-  CallableLowering(CallableGraph &graph, const sema::CallableAnalysis &analysis,
+  CallableLowering(CallableGraph &graph, const ast::Module &sourceModule,
+                   const sema::CallableAnalysis &analysis,
+                   const sema::EffectAnalysis &effectAnalysis,
                    const ContextMap &contexts)
-      : graph_(graph), analysis_(analysis), contexts_(contexts) {}
+      : graph_(graph), sourceModule_(sourceModule), analysis_(analysis),
+        effectAnalysis_(effectAnalysis), contexts_(contexts) {}
 
   void lower(const ast::CallableDeclaration &callable, bool isKernel) {
     std::function<void(const ast::Statement &)> assignments = [&](const auto &statement) {
@@ -265,19 +285,24 @@ public:
     assignments(callable.body);
     const auto *context = analysis_.contexts.at(&callable);
     const auto metadata = context ? contexts_.at(context->identifier) : ContextMetadataRef{};
-    graph_.setSignature({{"return_type", callable.resultType.str()},
-                         {"effects", joinTypeReferences(callable.effects)},
-                         {"where", joinAllowsClauses(callable.allowsClauses)},
-                         {"execution_context", context ? context->identifier : "unspecified"},
-                         {"execution_domain", context ? context->name.components.front()
-                                                      : isKernel ? "Gpu" : "context_independent"}},
-                        metadata);
+    std::map<std::string, std::string> sigAttrs = {
+        {"return_type", callable.resultType.str()},
+        {"effects", joinTypeReferences(callable.effects)},
+        {"where", joinAllowsClauses(callable.allowsClauses)},
+        {"execution_context", context ? context->identifier : "unspecified"},
+        {"execution_domain", context ? context->name.components.front()
+                                     : isKernel ? "Gpu" : "context_independent"}};
+    if (!callable.outlivesClauses.empty()) {
+      sigAttrs.emplace("outlives", joinOutlivesClauses(callable.outlivesClauses));
+    }
+    graph_.setSignature(std::move(sigAttrs), metadata);
     scopes_.emplace_back();
     std::vector<CallableOperation> prefix;
     for (const auto &parameter : callable.parameters) {
       auto id = graph_.addParameter(parameter.name, parameter.type.str(),
                                     parameter.isContextEvidence ? metadata : ContextMetadataRef{},
-                                    parameter.location);
+                                    parameter.location,
+                                    parameter.isLifetimeEvidence);
       if (id) {
         const bool slot = mutableLocal(parameter.name, parameter.type);
         auto binding = *id;
@@ -378,6 +403,40 @@ private:
                  ? std::nullopt
                  : std::optional<CallableValueId>{id};
     }
+    if (expression.kind == ast::ExpressionKind::Perform) {
+      std::vector<CallableValueId> operands;
+      for (const auto &argument : expression.arguments) {
+        if (const auto id = lowerExpression(argument, body)) {
+          operands.push_back(*id);
+        }
+      }
+      auto operation = graph_.makeOperation(CallableOperationKind::Perform,
+                                            expression.name.str(),
+                                            expression.location);
+      operation.attributes.emplace("type", info.type.str());
+      const std::string opName = expression.name.components.back();
+      ast::QualifiedName aliasQ = expression.name;
+      aliasQ.components.pop_back();
+      operation.attributes.emplace("alias", aliasQ.str());
+      operation.attributes.emplace("operation", opName);
+      if (!info.effects.empty()) {
+        operation.attributes.emplace("effect", info.effects.front().name.str());
+      } else {
+        operation.attributes.emplace("effect", aliasQ.str());
+      }
+      if (info.lifetimeName) {
+        operation.attributes.emplace("lifetime", *info.lifetimeName);
+      }
+      if (info.context) {
+        operation.context = contexts_.at(info.context->identifier);
+      }
+      operation.operands = std::move(operands);
+      const auto id = operation.id;
+      body.push_back(std::move(operation));
+      return info.type.reference.name.str() == "void"
+                 ? std::nullopt
+                 : std::optional<CallableValueId>{id};
+    }
     std::vector<CallableValueId> operands;
     for (const auto &argument : expression.arguments) {
       const auto id = lowerExpression(argument, body);
@@ -385,11 +444,22 @@ private:
         operands.push_back(*id);
       }
     }
-    const bool isCall = expression.kind == ast::ExpressionKind::Call;
+    const bool isCall = expression.kind == ast::ExpressionKind::Call ||
+                        expression.kind == ast::ExpressionKind::Perform;
     const bool arithmetic = expression.kind == ast::ExpressionKind::Binary || expression.kind == ast::ExpressionKind::Unary;
-    auto operation = graph_.makeOperation(isCall ? CallableOperationKind::Call
-        : expression.kind == ast::ExpressionKind::Binary ? CallableOperationKind::Binary
-        : expression.kind == ast::ExpressionKind::Unary ? CallableOperationKind::Unary : CallableOperationKind::Literal,
+    CallableOperationKind opKind = CallableOperationKind::Literal;
+    if (isCall) {
+      if (info.calleeKind == "alloc_buffer") opKind = CallableOperationKind::Alloc;
+      else if (info.calleeKind == "borrow_view") opKind = CallableOperationKind::BorrowView;
+      else if (info.calleeKind == "loan_acquire") opKind = CallableOperationKind::LoanAcquire;
+      else if (info.calleeKind == "loan_release") opKind = CallableOperationKind::LoanRelease;
+      else opKind = CallableOperationKind::Call;
+    } else if (expression.kind == ast::ExpressionKind::Binary) {
+      opKind = CallableOperationKind::Binary;
+    } else if (expression.kind == ast::ExpressionKind::Unary) {
+      opKind = CallableOperationKind::Unary;
+    }
+    auto operation = graph_.makeOperation(opKind,
                                           isCall ? (info.calleeName.empty() ? expression.name.str() : info.calleeName) : "",
                                           expression.location);
     operation.attributes.emplace("type", info.type.str());
@@ -398,6 +468,28 @@ private:
       operation.attributes.emplace("callee_kind", info.calleeKind);
       operation.attributes.emplace("effects", joinTypeReferences(info.effects));
       operation.attributes.emplace("await", info.isAwait ? "true" : "false");
+      if (info.lifetimeName) {
+        operation.attributes.emplace("lifetime", *info.lifetimeName);
+      }
+      if (info.borrowSource) {
+        operation.attributes.emplace("borrow_source", *info.borrowSource);
+        operation.attributes.emplace("mutability", info.isMutableBorrow ? "mutable" : "shared");
+      }
+      if (info.loanLifetime) {
+        operation.attributes.emplace("loan_lifetime", *info.loanLifetime);
+      }
+      if (!info.loanedBuffers.empty()) {
+        std::ostringstream joined;
+        for (std::size_t idx = 0; idx < info.loanedBuffers.size(); ++idx) {
+          if (idx != 0) joined << ", ";
+          joined << info.loanedBuffers[idx];
+          graph_.addLoanEdge(LoanEdge{
+              operation.id, info.loanedBuffers[idx],
+              info.loanLifetime ? *info.loanLifetime : "",
+              info.isMutableBorrow, expression.location});
+        }
+        operation.attributes.emplace("loaned_buffers", joined.str());
+      }
       if (info.context) {
         operation.context = contexts_.at(info.context->identifier);
       }
@@ -509,6 +601,77 @@ private:
         body.push_back(std::move(operation));
         continue;
       }
+      if (statement.kind == ast::StatementKind::Handle) {
+        std::vector<HandlerBindingRecord> loweredBindings;
+        for (const ast::HandlerBinding &b : statement.handlerBindings) {
+          HandlerBindingRecord rec;
+          rec.effectAlias = b.effectAlias;
+          rec.handlerName = b.handlerName.str();
+          rec.location = b.location;
+          const ast::HandlerDeclaration *hDecl = nullptr;
+          for (const auto &cand : sourceModule_.handlers) {
+            if (cand.name.str() == rec.handlerName) {
+              hDecl = &cand;
+              break;
+            }
+          }
+          if (hDecl) {
+            rec.handledEffect = hDecl->handledEffect.name.str();
+            if (auto cIt = effectAnalysis_.handlerClasses.find(hDecl);
+                cIt != effectAnalysis_.handlerClasses.end()) {
+              rec.handlerClass = sema::handlerClassName(cIt->second);
+            }
+            for (std::size_t i = 0; i < hDecl->parameters.size() &&
+                                    i < b.arguments.size(); ++i) {
+              const auto &param = hDecl->parameters[i];
+              const auto &arg = b.arguments[i];
+              if (param.isLifetimeEvidence) {
+                rec.lifetimeArgs[param.name] = arg.name.str();
+              } else if (param.isContextEvidence) {
+                if (auto eIt = analysis_.expressions.find(&arg);
+                    eIt != analysis_.expressions.end() && eIt->second.context) {
+                  rec.contextArg = contexts_.at(eIt->second.context->identifier);
+                }
+              } else {
+                if (auto id = lowerExpression(arg, body)) {
+                  rec.runtimeOperands.push_back(*id);
+                }
+              }
+            }
+          }
+          loweredBindings.push_back(std::move(rec));
+        }
+        auto operation = graph_.makeOperation(CallableOperationKind::HandlerRegion,
+                                              statement.lifetimeName,
+                                              statement.location);
+        if (!statement.lifetimeName.empty()) {
+          operation.attributes.emplace("lifetime", statement.lifetimeName);
+        }
+        if (statement.isReturnHandle) {
+          operation.attributes.emplace("return_handle", "true");
+        }
+        operation.handlerBindings = std::move(loweredBindings);
+        operation.body = lowerBlock(statement.statements.at(0), true);
+        body.push_back(std::move(operation));
+        continue;
+      }
+      if (statement.kind == ast::StatementKind::LifetimeScope) {
+        auto operation = graph_.makeOperation(CallableOperationKind::LifetimeScope,
+                                              statement.lifetimeName, statement.location);
+        operation.attributes.emplace("lifetime", statement.lifetimeName);
+        if (statement.autoAwait) {
+          operation.attributes.emplace("auto_await", "true");
+          if (statement.expression) {
+            if (auto it = analysis_.expressions.find(&*statement.expression);
+                it != analysis_.expressions.end() && it->second.context) {
+              operation.context = contexts_.at(it->second.context->identifier);
+            }
+          }
+        }
+        operation.body = lowerBlock(statement.statements.at(0), true);
+        body.push_back(std::move(operation));
+        continue;
+      }
       if (statement.kind == ast::StatementKind::Return) {
         std::vector<CallableValueId> operands;
         if (statement.expression) {
@@ -547,27 +710,378 @@ private:
   }
 
   CallableGraph &graph_;
+  const ast::Module &sourceModule_;
   const sema::CallableAnalysis &analysis_;
+  const sema::EffectAnalysis &effectAnalysis_;
   const ContextMap &contexts_;
   std::vector<std::unordered_map<std::string, Binding>> scopes_;
   std::unordered_set<std::string> assigned_;
 };
 
+class HandlerBodyLowering {
+public:
+  HandlerBodyLowering(HandlerGraph &handler, const ContextMap &contexts)
+      : handler_(handler), contexts_(contexts) {}
+
+  CallableOperation makeOp(CallableOperationKind kind, std::string name,
+                           SourceLocation loc) {
+    CallableOperation op;
+    op.id = handler_.nextValueId++;
+    op.kind = kind;
+    op.name = std::move(name);
+    op.location = loc;
+    return op;
+  }
+
+  void lower(const ast::HandlerDeclaration &decl) {
+    scopes_.emplace_back();
+    for (const auto &p : decl.parameters) {
+      std::optional<CallableValueId> pid;
+      ContextMetadataRef ctx;
+      if (p.isContextEvidence) {
+        if (auto it = contexts_.find(p.type.reference.name.str());
+            it != contexts_.end()) {
+          ctx = it->second;
+        }
+        contextParamName_ = p.name;
+        defaultContext_ = ctx;
+      } else if (!p.isLifetimeEvidence) {
+        pid = handler_.nextValueId++;
+        scopes_.back().emplace(p.name, LocalBinding{*pid, p.type.str(), false});
+      }
+      handler_.parameters.push_back(
+          CallableParameter{pid, p.name, p.type.str(), ctx, p.location,
+                            p.isLifetimeEvidence});
+    }
+
+    for (const auto &stmt : decl.setupStatements) {
+      lowerStatement(stmt, handler_.setupBody);
+    }
+
+    for (const auto &opClause : decl.opClauses) {
+      HandlerOpGraph opGraph;
+      opGraph.name = opClause.name;
+      opGraph.location = opClause.location;
+      scopes_.emplace_back();
+      for (const auto &p : opClause.parameters) {
+        const CallableValueId pid = handler_.nextValueId++;
+        opGraph.parameters.push_back(
+            CallableParameter{pid, p.name, p.type.str(), {}, p.location, false});
+        scopes_.back().emplace(p.name, LocalBinding{pid, p.type.str(), false});
+      }
+      lowerBlockInto(opClause.body, opGraph.body, false);
+      scopes_.pop_back();
+      handler_.operations.push_back(std::move(opGraph));
+    }
+
+    if (decl.returnClause) {
+      handler_.returnParamName = decl.returnClause->parameterName;
+      const CallableValueId rid = handler_.nextValueId++;
+      handler_.returnParamId = rid;
+      scopes_.emplace_back();
+      scopes_.back().emplace(decl.returnClause->parameterName,
+                             LocalBinding{rid, "i32", false});
+      lowerBlockInto(decl.returnClause->body, handler_.returnBody, false);
+      scopes_.pop_back();
+    }
+  }
+
+private:
+  struct LocalBinding {
+    CallableValueId id = 0;
+    std::string type;
+    bool slot = false;
+  };
+
+  std::optional<LocalBinding> findLocal(const std::string &name) const {
+    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+      if (auto found = it->find(name); found != it->end()) return found->second;
+    }
+    return std::nullopt;
+  }
+
+  std::string inferExprType(const ast::Expression &expr) const {
+    switch (expr.kind) {
+    case ast::ExpressionKind::Literal:
+      if (expr.literal.kind == ast::LiteralKind::Boolean) return "bool";
+      if (expr.literal.kind == ast::LiteralKind::Integer) return "i32";
+      return "f32";
+    case ast::ExpressionKind::Reference:
+      if (auto loc = findLocal(expr.name.str())) return loc->type;
+      return "f32";
+    case ast::ExpressionKind::Unary:
+      return expr.arguments.empty() ? "f32" : inferExprType(expr.arguments[0]);
+    case ast::ExpressionKind::Binary:
+      if (expr.op == "==" || expr.op == "!=" || expr.op == "<" ||
+          expr.op == "<=" || expr.op == ">" || expr.op == ">=" ||
+          expr.op == "&&" || expr.op == "||") {
+        return "bool";
+      }
+      if (!expr.arguments.empty()) {
+        const auto lt = inferExprType(expr.arguments[0]);
+        if (lt != "i32" || expr.arguments.size() < 2) return lt;
+        return inferExprType(expr.arguments[1]);
+      }
+      return "f32";
+    case ast::ExpressionKind::Call: {
+      const std::string name = expr.name.str();
+      if (name == "gpu::global_id" || name == "gpu::thread_id" ||
+          name == "gpu::block_id" || name == "gpu::block_dim") return "index";
+      if (name == "gpu::load" || name == "host::load") return "f32";
+      if (name == "gpu::alloc" && expr.arguments.size() >= 2 &&
+          expr.arguments[1].kind == ast::ExpressionKind::ContextReference)
+        return "own(@" + expr.arguments[1].name.str() + ") gpu::buffer<f32>";
+      if (name == "host::alloc" && expr.arguments.size() >= 2 &&
+          expr.arguments[1].kind == ast::ExpressionKind::ContextReference)
+        return "own(@" + expr.arguments[1].name.str() + ") host::buffer<f32>";
+      return "void";
+    }
+    default:
+      return "void";
+    }
+  }
+
+  std::optional<CallableValueId> lowerExpression(
+      const ast::Expression &expr, std::vector<CallableOperation> &out,
+      const std::string &expectedType = "") {
+    if (expr.kind == ast::ExpressionKind::ContextReference) return std::nullopt;
+    if (expr.kind == ast::ExpressionKind::Reference) {
+      auto loc = findLocal(expr.name.str());
+      if (!loc) return std::nullopt;
+      if (!loc->slot) return loc->id;
+      auto op = makeOp(CallableOperationKind::Load, "", expr.location);
+      op.attributes["type"] = loc->type;
+      op.operands = {loc->id};
+      const auto id = op.id;
+      out.push_back(std::move(op));
+      return id;
+    }
+    if (expr.kind == ast::ExpressionKind::Literal) {
+      auto op = makeOp(CallableOperationKind::Literal, "", expr.location);
+      op.attributes["type"] =
+          expectedType.empty() ? inferExprType(expr) : expectedType;
+      op.attributes["kind"] = literalKindName(expr.literal.kind);
+      op.attributes["value"] = expr.literal.value;
+      const auto id = op.id;
+      out.push_back(std::move(op));
+      return id;
+    }
+    if (expr.kind == ast::ExpressionKind::Unary) {
+      auto operand = lowerExpression(expr.arguments.at(0), out, expectedType);
+      auto op = makeOp(CallableOperationKind::Unary, "", expr.location);
+      op.attributes["type"] =
+          expectedType.empty() ? inferExprType(expr) : expectedType;
+      op.attributes["operator"] = expr.op;
+      if (operand) op.operands = {*operand};
+      const auto id = op.id;
+      out.push_back(std::move(op));
+      return id;
+    }
+    if (expr.kind == ast::ExpressionKind::Binary) {
+      const std::string ty =
+          expectedType.empty() ? inferExprType(expr) : expectedType;
+      const std::string sideTy =
+          (ty == "bool" && expr.op != "&&" && expr.op != "||") ? "" : ty;
+      auto lhs = lowerExpression(expr.arguments.at(0), out, sideTy);
+      auto rhs = lowerExpression(expr.arguments.at(1), out, sideTy);
+      auto op = makeOp(CallableOperationKind::Binary, "", expr.location);
+      op.attributes["type"] = ty;
+      op.attributes["operator"] = expr.op;
+      if (lhs) op.operands.push_back(*lhs);
+      if (rhs) op.operands.push_back(*rhs);
+      const auto id = op.id;
+      out.push_back(std::move(op));
+      return id;
+    }
+    if (expr.kind == ast::ExpressionKind::Call) {
+      const std::string name = expr.name.str();
+      if (name == "resume") {
+        auto op = makeOp(CallableOperationKind::Resume, "resume", expr.location);
+        op.attributes["type"] = "void";
+        for (const auto &arg : expr.arguments) {
+          if (auto id = lowerExpression(arg, out)) op.operands.push_back(*id);
+        }
+        const auto id = op.id;
+        out.push_back(std::move(op));
+        return id;
+      }
+      std::vector<CallableValueId> operands;
+      std::string lifeAttr;
+      for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
+        const auto &arg = expr.arguments[i];
+        if (arg.kind == ast::ExpressionKind::ContextReference) {
+          if (arg.name.str() != contextParamName_) lifeAttr = arg.name.str();
+          continue;
+        }
+        if (auto id = lowerExpression(arg, out)) operands.push_back(*id);
+      }
+      CallableOperationKind kind = CallableOperationKind::Call;
+      std::string calleeKind = "host_builtin";
+      if (name == "gpu::alloc" || name == "host::alloc") {
+        kind = CallableOperationKind::Alloc;
+        calleeKind = "alloc_buffer";
+      } else if (name == "view" || name == "mut_view") {
+        kind = CallableOperationKind::BorrowView;
+        calleeKind = "borrow_view";
+      } else if (name.starts_with("gpu::") &&
+                 (name == "gpu::global_id" || name == "gpu::thread_id" ||
+                  name == "gpu::block_id" || name == "gpu::block_dim" ||
+                  name == "gpu::load" || name == "gpu::store" ||
+                  name == "gpu::barrier" || name == "gpu::warp_barrier")) {
+        calleeKind = "gpu_builtin";
+      }
+      auto op = makeOp(kind, name, expr.location);
+      const std::string resTy =
+          expectedType.empty() ? inferExprType(expr) : expectedType;
+      op.attributes["type"] = resTy;
+      op.attributes["callee_kind"] = calleeKind;
+      op.attributes["await"] = "false";
+      if (!lifeAttr.empty()) op.attributes["lifetime"] = lifeAttr;
+      op.context = defaultContext_;
+      op.operands = std::move(operands);
+      const auto id = op.id;
+      out.push_back(std::move(op));
+      return resTy == "void" ? std::nullopt : std::optional<CallableValueId>{id};
+    }
+    if (expr.kind == ast::ExpressionKind::Perform) {
+      std::vector<CallableValueId> operands;
+      for (const auto &arg : expr.arguments) {
+        if (auto id = lowerExpression(arg, out)) operands.push_back(*id);
+      }
+      auto op = makeOp(CallableOperationKind::Perform, expr.name.str(), expr.location);
+      const std::string opName = expr.name.components.back();
+      ast::QualifiedName aliasQ = expr.name;
+      aliasQ.components.pop_back();
+      op.attributes["alias"] = aliasQ.str();
+      op.attributes["effect"] = aliasQ.str();
+      op.attributes["operation"] = opName;
+      op.attributes["type"] = expectedType.empty() ? "void" : expectedType;
+      op.operands = std::move(operands);
+      const auto id = op.id;
+      out.push_back(std::move(op));
+      return id;
+    }
+    return std::nullopt;
+  }
+
+  void lowerBlockInto(const ast::Statement &block,
+                      std::vector<CallableOperation> &out, bool nested) {
+    if (nested) scopes_.emplace_back();
+    for (const auto &stmt : block.statements) lowerStatement(stmt, out);
+    if (nested) scopes_.pop_back();
+  }
+
+  void lowerStatement(const ast::Statement &stmt,
+                      std::vector<CallableOperation> &out) {
+    if (stmt.kind == ast::StatementKind::Block) {
+      auto op = makeOp(CallableOperationKind::Block, "", stmt.location);
+      lowerBlockInto(stmt, op.body, true);
+      out.push_back(std::move(op));
+      return;
+    }
+    if (stmt.kind == ast::StatementKind::Call) {
+      if (stmt.expression) lowerExpression(*stmt.expression, out);
+      return;
+    }
+    if (stmt.kind == ast::StatementKind::Return) {
+      if (stmt.expression &&
+          stmt.expression->kind == ast::ExpressionKind::Call &&
+          stmt.expression->name.str() == "resume") {
+        lowerExpression(*stmt.expression, out);
+        return;
+      }
+      auto op = makeOp(CallableOperationKind::Return, "", stmt.location);
+      if (stmt.expression) {
+        if (auto id = lowerExpression(*stmt.expression, out))
+          op.operands.push_back(*id);
+      }
+      out.push_back(std::move(op));
+      return;
+    }
+    if (stmt.kind == ast::StatementKind::Variable) {
+      const auto &v = stmt.variable;
+      std::vector<CallableValueId> operands;
+      if (v.initializer && v.initializer->kind != ast::ExpressionKind::Literal) {
+        if (auto id = lowerExpression(*v.initializer, out, v.type.str()))
+          operands.push_back(*id);
+      }
+      auto op = makeOp(CallableOperationKind::Variable, v.name, v.location);
+      op.attributes = {
+          {"initialized", v.initializer ? "true" : "false"},
+          {"mutability", v.isConstant ? "const" : "mutable"},
+          {"storage", "automatic"},
+          {"type", v.type.str()}};
+      op.operands = std::move(operands);
+      if (v.initializer && v.initializer->kind == ast::ExpressionKind::Literal) {
+        op.attributes["initializer.kind"] = literalKindName(v.initializer->literal.kind);
+        op.attributes["initializer.value"] = v.initializer->literal.value;
+      }
+      scopes_.back().emplace(v.name, LocalBinding{op.id, v.type.str(), false});
+      out.push_back(std::move(op));
+      return;
+    }
+    if (stmt.kind == ast::StatementKind::If) {
+      auto op = makeOp(CallableOperationKind::If, "", stmt.location);
+      if (stmt.expression) {
+        if (auto cid = lowerExpression(*stmt.expression, op.condition, "bool"))
+          op.operands.push_back(*cid);
+      }
+      auto thenBlk = makeOp(CallableOperationKind::Block, "", stmt.statements.at(0).location);
+      lowerBlockInto(stmt.statements.at(0), thenBlk.body, true);
+      op.body.push_back(std::move(thenBlk));
+      if (!stmt.alternative.empty()) {
+        auto elseBlk = makeOp(CallableOperationKind::Block, "", stmt.alternative.front().location);
+        if (stmt.alternative.front().kind == ast::StatementKind::If) {
+          lowerStatement(stmt.alternative.front(), elseBlk.body);
+        } else {
+          lowerBlockInto(stmt.alternative.front(), elseBlk.body, true);
+        }
+        op.alternative.push_back(std::move(elseBlk));
+      }
+      out.push_back(std::move(op));
+      return;
+    }
+  }
+
+  HandlerGraph &handler_;
+  const ContextMap &contexts_;
+  std::string contextParamName_;
+  ContextMetadataRef defaultContext_;
+  std::vector<std::unordered_map<std::string, LocalBinding>> scopes_;
+};
+
+void lowerHandlers(const ast::Module &sourceModule, Module &module,
+                   const sema::EffectAnalysis &effectAnalysis,
+                   const ContextMap &contexts) {
+  for (const auto &decl : sourceModule.handlers) {
+    HandlerGraph hg;
+    hg.name = decl.name.str();
+    hg.handledEffect = decl.handledEffect.name.str();
+    hg.handlerClass =
+        sema::handlerClassName(effectAnalysis.handlerClasses.at(&decl));
+    hg.handledLifetimes = decl.handledLifetimes;
+    hg.location = decl.location;
+    HandlerBodyLowering(hg, contexts).lower(decl);
+    module.addHandlerGraph(std::move(hg));
+  }
+}
+
 void lowerCallables(const ast::Module &sourceModule, Module &module,
                     const sema::CallableAnalysis &analysis,
+                    const sema::EffectAnalysis &effectAnalysis,
                     const ContextMap &contexts) {
   for (const auto &kernel : sourceModule.kernels) {
     auto &graph = module.addKernelGraph(kernel.name.str(), kernel.location);
-    CallableLowering(graph, analysis, contexts).lower(kernel, true);
+    CallableLowering(graph, sourceModule, analysis, effectAnalysis, contexts).lower(kernel, true);
   }
   for (const auto &procedure : sourceModule.procedures) {
     auto &graph = module.addProcedureGraph(procedure.name.str(), procedure.location);
-    CallableLowering(graph, analysis, contexts).lower(procedure, false);
+    CallableLowering(graph, sourceModule, analysis, effectAnalysis, contexts).lower(procedure, false);
   }
   for (const auto &pipeline : sourceModule.pipelines) {
     for (const auto &stage : pipeline.stages) {
       auto &graph = module.addStageGraph(stage.name.str(), stage.location);
-      CallableLowering(graph, analysis, contexts).lower(stage, false);
+      CallableLowering(graph, sourceModule, analysis, effectAnalysis, contexts).lower(stage, false);
     }
   }
 }
@@ -781,6 +1295,7 @@ void lowerEntryStates(const ast::Module &source, Module &module,
 Module lowerModule(const ast::Module &sourceModule, std::string sourceName, bool contextOnly) {
   sema::validateContexts(sourceModule);
   sema::validateResources(sourceModule);
+  const auto effectAnalysis = sema::validateEffectsAndHandlers(sourceModule);
   sema::validateCompositions(sourceModule);
   const auto callableAnalysis = sema::validateCallables(sourceModule, contextOnly);
 
@@ -842,7 +1357,8 @@ Module lowerModule(const ast::Module &sourceModule, std::string sourceName, bool
     }
   }
 
-  lowerCallables(sourceModule, graph, callableAnalysis, contextsByIdentifier);
+  lowerHandlers(sourceModule, graph, effectAnalysis, contextsByIdentifier);
+  lowerCallables(sourceModule, graph, callableAnalysis, effectAnalysis, contextsByIdentifier);
   lowerResources(sourceModule, graph);
   lowerCompositions(sourceModule, graph);
   lowerResourceContextTemplates(sourceModule, graph, contextsByIdentifier);
