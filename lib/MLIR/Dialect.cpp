@@ -309,8 +309,33 @@ LogicalResult TransitionOp::verifySymbolUses(SymbolTableCollection &tables) {
     return emitOpError("callee has an invalid transition result signature");
   if (!getTypeArguments().empty())
     return emitOpError("executable generic transition substitution is not implemented");
-  if (getArguments().getTypes() != signature.getInputs() ||
-      getSuccessor().getType() != signature.getResult(0))
+  auto typesMatch = [](Type actual, Type expected) {
+    if (actual == expected) return true;
+    if (auto ar = dyn_cast<ResourceType>(actual), er = dyn_cast<ResourceType>(expected);
+        ar && er) {
+      return ar.getState() == er.getState() &&
+             ar.getArguments().size() == er.getArguments().size();
+    }
+    if (auto am = dyn_cast<MemRefType>(actual)) {
+      if (auto eu = dyn_cast<UnresolvedType>(expected)) {
+        DictionaryAttr dict = eu.getSourceType();
+        if (auto n = dict.getAs<StringAttr>("name")) {
+          const StringRef name = n.getValue();
+          if (name == "gpu::span" || name == "gpu::shared_span" ||
+              name == "host::span") {
+            return am.getRank() == 1 && am.getElementType().isF32();
+          }
+        }
+      }
+    }
+    return false;
+  };
+  bool ok = (getArguments().size() == signature.getNumInputs()) &&
+            typesMatch(getSuccessor().getType(), signature.getResult(0));
+  for (std::size_t i = 0; ok && i < getArguments().size(); ++i) {
+    ok = typesMatch(getArguments()[i].getType(), signature.getInput(i));
+  }
+  if (!ok)
     return emitOpError("transition operands/result disagree with the declaration");
   return references(*this, tables);
 }

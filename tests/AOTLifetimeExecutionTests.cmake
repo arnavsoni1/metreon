@@ -763,4 +763,155 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E env CUDA_DISABLE_JIT=1 ./lifetime_
 if(NOT result EQUAL 0 OR NOT stderr STREQUAL "")
     message(FATAL_ERROR "EFF-4 cross-backend SwiGLU CUDA vs CPU parity failed: ${result} ${stdout} ${stderr}")
 endif()
-message(STATUS "MEM-1..4 + EFF-1..4 full algebraic handler & cross-backend GPU executables verified on live CUDA")
+
+# 8. Live RTX 4050 CUDA execution of `.mtr` source-level executable resources
+#    & GPU accumulators (`pool`, `KVCacheSlot` cp.async + `BlockSum` block
+#    warp-shuffle + barrier reduction) with zero manual free/wait!
+set(src_resource_accum "
+context Host::Process grants {
+    host_memory,
+    gpu_alloc,
+    gpu_free,
+    gpu_copy,
+    gpu_await,
+    gpu_launch<blk_ctx>
+} host;
+
+context Host::Loop host_loop;
+
+context Gpu::Block grants {
+    gpu_load,
+    gpu_store,
+    gpu_barrier,
+    gpu_warp_barrier,
+    gpu_async_copy,
+    gpu_await
+} blk_ctx;
+
+resource KVTile<S: AddressSpace> {
+    policy shared_pool;
+    droppable state Vacant(storage: own buffer<S>);
+    must_complete state Prefetching(storage: own buffer<S>, ticket: own event<Copy>);
+    droppable state Ready(storage: own buffer<S>);
+    terminal state Retired(storage: own buffer<S>);
+
+    transition prefetch<C: Context>(
+        @cx: C;
+        self: own Vacant,
+        src: gpu::span<f32>
+    ) -> Prefetching
+    !{gpu_async_copy}
+    where C allows {gpu_async_copy}
+    impl async_copy_issue;
+
+    await transition complete<C: Context>(
+        @cx: C;
+        self: own Prefetching
+    ) -> Ready
+    !{gpu_await}
+    where C allows {gpu_await}
+    impl async_copy_wait;
+
+    transition recycle(self: own Ready) -> Retired
+    impl repack;
+}
+
+pool kv_pool: KVTile<gpu::shared> {
+    capacity 1;
+    tile_extent 64;
+}
+
+resource BlockSum<S: AddressSpace> {
+    policy shared_pool;
+    droppable state Partial(sum: f32);
+    terminal state Done(sum: f32);
+
+    accumulator Partial(block, add);
+
+    transition commit<C: Context>(
+        @cx: C;
+        self: own Partial
+    ) -> Done
+    !{gpu_barrier, gpu_warp_barrier}
+    where C allows {gpu_barrier, gpu_warp_barrier}
+    impl accumulator_commit;
+}
+
+pool sum_pool: BlockSum<gpu::shared> {
+    capacity 1;
+}
+
+kernel kv_block_sum(
+    @cx: blk_ctx;
+    src: gpu::span<f32>,
+    out: gpu::span<f32>
+) !{gpu_load, gpu_store, gpu_barrier, gpu_warp_barrier, gpu_async_copy, gpu_await}
+where blk_ctx allows {gpu_load, gpu_store, gpu_barrier, gpu_warp_barrier, gpu_async_copy, gpu_await} {
+    index bid = gpu::block_id(@cx);
+    index tid = gpu::thread_id(@cx);
+    if (bid == 0) {
+        own KVTile::Vacant<gpu::shared> s0 = resource::construct(@cx; kv_pool, 0, 0.0);
+        own KVTile::Prefetching<gpu::shared> s1 = KVTile::prefetch(@cx; s0, src);
+        own KVTile::Ready<gpu::shared> s2 = KVTile::complete(@cx; s1);
+        f32 elem = resource::extract::storage(@cx; s2, tid);
+        own KVTile::Retired<gpu::shared> s3 = KVTile::recycle(s2);
+        resource::drop(@cx; s3);
+
+        own BlockSum::Partial<gpu::shared> a0 = resource::construct(@cx; sum_pool, 0, 0.0);
+        own BlockSum::Partial<gpu::shared> a1 = accumulator::init(@cx; a0);
+        own BlockSum::Partial<gpu::shared> a2 = accumulator::update(@cx; a1, elem);
+        own BlockSum::Done<gpu::shared> a3 = BlockSum::commit(@cx; a2);
+        f32 total = resource::extract::sum(@cx; a3);
+        resource::drop(@cx; a3);
+
+        if (tid == 0) {
+            gpu::store(@cx; out, 0, total);
+        }
+    }
+    return;
+}
+
+procedure main(@cx: host) -> i32
+!{host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<blk_ctx>}
+where host allows {host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<blk_ctx>} {
+    const index n = 64;
+    handle lifetime @mem {
+        own(@mem) host::buffer<f32> h_in  = perform HostAlloc::alloc<f32>(n);
+        own(@mem) host::buffer<f32> h_out = perform HostAlloc::alloc<f32>(1);
+        own(@mem) gpu::buffer<f32>  d_in  = perform GpuAlloc::alloc<f32>(n);
+        own(@mem) gpu::buffer<f32>  d_out = perform GpuAlloc::alloc<f32>(1);
+
+        f32 v = 1.0;
+        for<@cx: host_loop> (index i) in 0..n {
+            host::store(@cx; mut_view(h_in), i, v);
+            v = v + 1.0;
+        }
+
+        handle lifetime @exec {
+            perform GpuExec::upload(mut_view(d_in), view(h_in));
+            perform GpuExec::sync();
+            perform GpuExec::launch<kv_block_sum>(1, 64, view(d_in), mut_view(d_out));
+            perform GpuExec::sync();
+            perform GpuExec::download(view(d_out), mut_view(h_out));
+        } with {
+            GpuExec => StructuredStream(@cx, @exec)
+        };
+
+        f32 got = host::load(@cx; view(h_out), 0);
+        if (got < 2079.5 || got > 2080.5) {
+            return 21;
+        }
+    } with {
+        HostAlloc => StaticSlabArena(@cx, @mem),
+        GpuAlloc  => StaticSlabArena(@cx, @mem)
+    };
+    return 0;
+}
+")
+compile_lifetime("${src_resource_accum}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env CUDA_DISABLE_JIT=1 ./lifetime_scale
+    WORKING_DIRECTORY "${WORK_DIR}" RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+if(NOT result EQUAL 0 OR NOT stderr STREQUAL "")
+    message(FATAL_ERROR "Source-level resource + accumulator live CUDA execution failed: ${result} ${stdout} ${stderr}")
+endif()
+message(STATUS "MEM-1..4 + EFF-1..4 + source-level resources & accumulators verified on live CUDA")

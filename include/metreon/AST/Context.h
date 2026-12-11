@@ -2,6 +2,7 @@
 
 #include "metreon/Basic/SourceLocation.h"
 
+#include <cstdint>
 #include <sstream>
 #include <optional>
 #include <string>
@@ -187,12 +188,14 @@ struct ResourceField {
 struct ResourceStateDeclaration {
   std::string name;
   std::vector<ResourceField> fields;
+  std::string lifecycle;
   SourceLocation location;
 };
 
 struct ResourceAccumulatorDeclaration {
   std::string stateName;
   QualifiedName scope;
+  std::string op;
   SourceLocation stateLocation;
   SourceLocation location;
 };
@@ -267,6 +270,7 @@ struct ResourceTransitionDeclaration {
   std::vector<TypeReference> effects;
   std::vector<AllowsClause> allowsClauses;
   std::vector<OutlivesClause> outlivesClauses;
+  std::string implKind;
   bool isAwait = false;
   SourceLocation location;
 };
@@ -275,9 +279,18 @@ struct ResourceDeclaration {
   QualifiedName name;
   std::vector<ContextParameter> parameters;
   std::vector<TransitionParameter> lifetimeParameters;
+  std::string soaPolicy;
   std::vector<ResourceStateDeclaration> states;
   std::vector<ResourceAccumulatorDeclaration> accumulators;
   std::vector<ResourceTransitionDeclaration> transitions;
+  SourceLocation location;
+};
+
+struct ResourcePoolDeclaration {
+  std::string name;
+  TypeReference resourceType;
+  std::optional<std::int64_t> capacity;
+  std::optional<std::int64_t> tileExtent;
   SourceLocation location;
 };
 
@@ -445,6 +458,7 @@ struct HandlerDeclaration {
 struct Module {
   std::vector<ContextDeclaration> contexts;
   std::vector<ResourceDeclaration> resources;
+  std::vector<ResourcePoolDeclaration> resourcePools;
   std::vector<EffectDeclaration> effects;
   std::vector<HandlerDeclaration> handlers;
   std::vector<KernelDeclaration> kernels;

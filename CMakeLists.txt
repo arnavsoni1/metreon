@@ -175,7 +175,7 @@ if(METREON_ENABLE_MLIR)
     add_dependencies(metreon_mlir metreon_mlir_import)
     add_library(metreon_resource_dialect_lowering lib/MLIR/ResourceDialectLowering.cpp)
     target_link_libraries(metreon_resource_dialect_lowering PUBLIC metreon_mlir_import
-        MLIRFuncDialect MLIRArithDialect MLIRMemRefDialect)
+        MLIRFuncDialect MLIRArithDialect MLIRMemRefDialect MLIRSCFDialect)
     metreon_enable_warnings(metreon_resource_dialect_lowering)
     add_dependencies(metreon_mlir metreon_resource_dialect_lowering)
     add_library(metreon_resource_soa_lowering lib/MLIR/ResourceSoALowering.cpp)

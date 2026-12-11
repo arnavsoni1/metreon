@@ -141,6 +141,7 @@ void validateResources(const ast::Module &module) {
   };
 
   std::unordered_set<std::string> resourceNames;
+  std::unordered_map<std::string, const ast::ResourceDeclaration *> resourcesByName;
 
   for (const ast::ResourceDeclaration &resource : module.resources) {
     const std::string resourceName = resource.name.str();
@@ -148,6 +149,17 @@ void validateResources(const ast::Module &module) {
       throw DiagnosticError({"sema.duplicate_resource",
                              "duplicate resource declaration `" +
                                  resourceName + "`",
+                             resource.location});
+    }
+    resourcesByName.emplace(resourceName, &resource);
+    if (!resource.soaPolicy.empty() && resource.soaPolicy != "shared_pool" &&
+        resource.soaPolicy != "global_pool" &&
+        resource.soaPolicy != "local_slot") {
+      throw DiagnosticError({"sema.invalid_soa_policy",
+                             "invalid resource SoA policy `" +
+                                 resource.soaPolicy +
+                                 "`; expected `shared_pool`, `global_pool`, or "
+                                 "`local_slot`",
                              resource.location});
     }
 
@@ -249,6 +261,15 @@ void validateResources(const ast::Module &module) {
                  "host::pinned",
              accumulator.scope.location});
       }
+      if (!accumulator.op.empty() && accumulator.op != "add" &&
+          accumulator.op != "mul" && accumulator.op != "min" &&
+          accumulator.op != "max") {
+        throw DiagnosticError(
+            {"sema.invalid_accumulator_op",
+             "invalid accumulator op `" + accumulator.op +
+                 "`; expected `add`, `mul`, `min`, or `max`",
+             accumulator.location});
+      }
     }
 
     std::unordered_map<std::string, std::vector<std::string>>
@@ -349,6 +370,19 @@ void validateResources(const ast::Module &module) {
 
       transitionsByState[sourceState].push_back(targetState);
 
+      if (!transition.implKind.empty() &&
+          transition.implKind != "async_copy_issue" &&
+          transition.implKind != "async_copy_wait" &&
+          transition.implKind != "repack" &&
+          transition.implKind != "accumulator_commit") {
+        throw DiagnosticError(
+            {"sema.invalid_transition_impl",
+             "invalid transition implementation kind `" + transition.implKind +
+                 "`; expected `async_copy_issue`, `async_copy_wait`, "
+                 "`repack`, or `accumulator_commit`",
+             transition.location});
+      }
+
       if (transition.isAwait) {
         const ast::ResourceStateDeclaration &source =
             *statesByName.at(sourceState);
@@ -399,6 +433,43 @@ void validateResources(const ast::Module &module) {
                state.location});
         }
       }
+    }
+  }
+
+  std::unordered_set<std::string> poolNames;
+  for (const ast::ResourcePoolDeclaration &pool : module.resourcePools) {
+    if (!poolNames.insert(pool.name).second) {
+      throw DiagnosticError({"sema.duplicate_resource_pool",
+                             "duplicate resource pool `" + pool.name + "`",
+                             pool.location});
+    }
+    const std::string targetName = pool.resourceType.name.str();
+    const auto found = resourcesByName.find(targetName);
+    if (found == resourcesByName.end()) {
+      throw DiagnosticError({"sema.unknown_resource_pool_target",
+                             "resource pool `" + pool.name +
+                                 "` targets unknown resource `" + targetName +
+                                 "`",
+                             pool.resourceType.location});
+    }
+    if (pool.resourceType.arguments.size() != found->second->parameters.size()) {
+      throw DiagnosticError({"sema.resource_pool_arity",
+                             "resource pool `" + pool.name +
+                                 "` generic arity disagrees with resource `" +
+                                 targetName + "`",
+                             pool.resourceType.location});
+    }
+    if (pool.capacity && *pool.capacity <= 0) {
+      throw DiagnosticError({"sema.invalid_resource_pool_property",
+                             "resource pool `" + pool.name +
+                                 "` capacity must be positive",
+                             pool.location});
+    }
+    if (pool.tileExtent && *pool.tileExtent <= 0) {
+      throw DiagnosticError({"sema.invalid_resource_pool_property",
+                             "resource pool `" + pool.name +
+                                 "` tile_extent must be positive",
+                             pool.location});
     }
   }
 }

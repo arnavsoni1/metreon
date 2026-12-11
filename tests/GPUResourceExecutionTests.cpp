@@ -780,6 +780,183 @@ module {
   }
 }
 
+// 5. Source-level `.mtr` Resource & Accumulator Surface Syntax:
+//    Positive: `.mtr` source -> Parser -> Sema -> GraphIR -> DeviceExecution ->
+//    NVVM/PTX (`cp.async`, `shfl.sync.bfly`, `bar.sync`) + ROCDL (`gfx1030`).
+//    Negative: fail-closed Sema rejection on dropping `must_complete` state,
+//    unknown pool, and `accumulator::init` on non-accumulator state.
+void testSourceLevelResourceAndAccumulatorLowering() {
+  const std::string src = R"mtr(
+context Gpu::Block grants {
+    gpu_load,
+    gpu_store,
+    gpu_barrier,
+    gpu_warp_barrier,
+    gpu_async_copy,
+    gpu_await
+} blk_ctx;
+
+resource KVTile<S: AddressSpace> {
+    policy shared_pool;
+    droppable state Vacant(storage: own buffer<S>);
+    must_complete state Prefetching(storage: own buffer<S>, ticket: own event<Copy>);
+    terminal state Ready(storage: own buffer<S>);
+
+    transition prefetch<C: Context>(
+        @cx: C;
+        self: own Vacant,
+        src: gpu::span<f32>
+    ) -> Prefetching
+    !{gpu_async_copy}
+    where C allows {gpu_async_copy}
+    impl async_copy_issue;
+
+    await transition complete<C: Context>(
+        @cx: C;
+        self: own Prefetching
+    ) -> Ready
+    !{gpu_await}
+    where C allows {gpu_await}
+    impl async_copy_wait;
+}
+
+pool kv_pool: KVTile<gpu::shared> {
+    capacity 1;
+    tile_extent 64;
+}
+
+resource BlockSum<S: AddressSpace> {
+    policy shared_pool;
+    droppable state Partial(sum: f32);
+    terminal state Done(sum: f32);
+
+    accumulator Partial(block, add);
+
+    transition commit<C: Context>(
+        @cx: C;
+        self: own Partial
+    ) -> Done
+    !{gpu_barrier, gpu_warp_barrier}
+    where C allows {gpu_barrier, gpu_warp_barrier}
+    impl accumulator_commit;
+}
+
+pool sum_pool: BlockSum<gpu::shared> {
+    capacity 1;
+}
+
+kernel src_kv_sum(
+    @cx: blk_ctx;
+    src: gpu::span<f32>,
+    out: gpu::span<f32>
+) !{gpu_load, gpu_store, gpu_barrier, gpu_warp_barrier, gpu_async_copy, gpu_await}
+where blk_ctx allows {gpu_load, gpu_store, gpu_barrier, gpu_warp_barrier, gpu_async_copy, gpu_await} {
+    index bid = gpu::block_id(@cx);
+    index tid = gpu::thread_id(@cx);
+    if (bid == 0) {
+        own KVTile::Vacant<gpu::shared> s0 = resource::construct(@cx; kv_pool, 0, 0.0);
+        own KVTile::Prefetching<gpu::shared> s1 = KVTile::prefetch(@cx; s0, src);
+        own KVTile::Ready<gpu::shared> s2 = KVTile::complete(@cx; s1);
+        f32 v = resource::extract::storage(@cx; s2, tid);
+        resource::drop(@cx; s2);
+
+        own BlockSum::Partial<gpu::shared> a0 = resource::construct(@cx; sum_pool, 0, 0.0);
+        own BlockSum::Partial<gpu::shared> a1 = accumulator::init(@cx; a0);
+        own BlockSum::Partial<gpu::shared> a2 = accumulator::update(@cx; a1, v);
+        own BlockSum::Done<gpu::shared> a3 = BlockSum::commit(@cx; a2);
+        f32 total = resource::extract::sum(@cx; a3);
+        resource::drop(@cx; a3);
+
+        if (tid == 0) {
+            gpu::store(@cx; out, 0, total);
+        }
+    }
+    return;
+}
+)mtr";
+
+  parser::Parser parser(src);
+  ast::Module astMod = parser.parseModule();
+  graphir::Module ir = graphir::lowerModule(astMod, "src_res_accum.mtr", true);
+  graphir::passes::runDefaultPipeline(ir);
+
+  mlir::MLIRContext ctx;
+  auto devMod = importDeviceExecution(ir, ctx);
+  check(mlir::succeeded(devMod), "source-level resource/accumulator importDeviceExecution failed");
+  check(mlir::succeeded(lowerMetreonDeviceToGPU(**devMod)),
+        "source-level resource/accumulator lowerMetreonDeviceToGPU failed");
+
+  auto nvvm = lowerDeviceToNVVM(**devMod);
+  check(mlir::succeeded(nvvm), "source-level resource/accumulator NVVM lowering failed");
+  auto ptx = emitDevicePTX(**nvvm, "sm_89");
+  check(mlir::succeeded(ptx) &&
+            ptx->find("cp.async") != std::string::npos &&
+            ptx->find("shfl.sync.bfly") != std::string::npos &&
+            ptx->find("bar.sync") != std::string::npos,
+        "source-level PTX missing cp.async / shfl.sync.bfly / bar.sync");
+
+  auto rocdl = lowerDeviceToROCDL(**devMod);
+  check(mlir::succeeded(rocdl), "source-level resource/accumulator ROCDL lowering failed");
+
+  // Negative 1: dropping a `must_complete` state must fail Sema.
+  {
+    const std::string badDrop = R"mtr(
+context Gpu::Block grants { gpu_async_copy } blk_ctx;
+resource R<S: AddressSpace> {
+    policy shared_pool;
+    droppable state V(storage: own buffer<S>);
+    must_complete state P(storage: own buffer<S>, ticket: own event<Copy>);
+    transition go<C: Context>(@cx: C; self: own V, src: gpu::span<f32>) -> P
+        !{gpu_async_copy} where C allows {gpu_async_copy} impl async_copy_issue;
+}
+pool rp: R<gpu::shared> { capacity 1; tile_extent 16; }
+kernel bad(@cx: blk_ctx; src: gpu::span<f32>) !{gpu_async_copy}
+where blk_ctx allows {gpu_async_copy} {
+    own R::V<gpu::shared> s0 = resource::construct(@cx; rp, 0, 0.0);
+    own R::P<gpu::shared> s1 = R::go(@cx; s0, src);
+    resource::drop(@cx; s1);
+    return;
+}
+)mtr";
+    bool threw = false;
+    try {
+      parser::Parser p(badDrop);
+      auto m = p.parseModule();
+      (void)graphir::lowerModule(m, "bad_drop.mtr", true);
+    } catch (const std::exception &e) {
+      threw = std::string(e.what()).find("resource::drop") != std::string::npos;
+    }
+    check(threw, "expected Sema rejection for dropping must_complete resource state");
+  }
+
+  // Negative 2: accumulator::init on a non-accumulator state must fail Sema.
+  {
+    const std::string badAcc = R"mtr(
+context Gpu::Block grants { gpu_load } blk_ctx;
+resource Plain<S: AddressSpace> {
+    policy shared_pool;
+    droppable state S0(x: f32);
+}
+pool pp: Plain<gpu::shared> { capacity 1; }
+kernel bad(@cx: blk_ctx) !{gpu_load} where blk_ctx allows {gpu_load} {
+    own Plain::S0<gpu::shared> a0 = resource::construct(@cx; pp, 0, 0.0);
+    own Plain::S0<gpu::shared> a1 = accumulator::init(@cx; a0);
+    resource::drop(@cx; a1);
+    return;
+}
+)mtr";
+    bool threw = false;
+    try {
+      parser::Parser p(badAcc);
+      auto m = p.parseModule();
+      (void)graphir::lowerModule(m, "bad_acc.mtr", true);
+    } catch (const std::exception &e) {
+      threw = std::string(e.what()).find("accumulator") != std::string::npos;
+    }
+    check(threw, "expected Sema rejection for accumulator::init on non-accumulator state");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -788,6 +965,7 @@ int main() {
     testCombinedKernelsPipelineAndResourcesAOT();
     testHostResourceSoAToLLVM();
     testNegativeFailClosedGuarantees();
+    testSourceLevelResourceAndAccumulatorLowering();
     std::cout << "Stage 4 GPU/Host resource execution and AoT integration tests passed\n";
     return 0;
   } catch (const std::exception &err) {

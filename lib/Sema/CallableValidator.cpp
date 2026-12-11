@@ -129,6 +129,8 @@ private:
   ast::ValueType hostBuiltin(const ast::Expression &expression);
   ast::ValueType tpuBuiltin(const ast::Expression &expression);
   ast::ValueType channelBuiltin(const ast::Expression &expression);
+  ast::ValueType resourceBuiltin(const ast::Expression &expression);
+  ast::ValueType accumulatorBuiltin(const ast::Expression &expression);
   void match(const ast::Expression &expression, const ast::ValueType &actual,
              const ast::ValueType &expected, bool isReturn = false);
   unsigned block(const ast::Statement &block, bool nested,
@@ -153,6 +155,8 @@ private:
   bool contextOnly_;
   CallableAnalysis analysis_;
   std::unordered_map<std::string, const ast::ContextDeclaration *> contexts_;
+  std::unordered_map<std::string, const ast::ResourceDeclaration *> resources_;
+  std::unordered_map<std::string, const ast::ResourcePoolDeclaration *> resourcePools_;
   std::unordered_map<std::string, const ast::ResourceDeclaration *> states_;
   std::unordered_map<std::string, const ast::EffectDeclaration *> effects_;
   std::unordered_map<std::string, const ast::HandlerDeclaration *> handlers_;
@@ -580,6 +584,7 @@ CallableAnalysis Validator::run() {
     handlers_[h.name.str()] = &h;
   }
   for (const auto &resource : module_.resources) {
+    resources_.emplace(resource.name.str(), &resource);
     for (const auto &state : resource.states) {
       states_.emplace(resource.name.str() + "::" + state.name, &resource);
     }
@@ -589,6 +594,9 @@ CallableAnalysis Validator::run() {
         fail("duplicate_transition", "duplicate transition `" + name + "`", transition.location);
       }
     }
+  }
+  for (const auto &pool : module_.resourcePools) {
+    resourcePools_.emplace(pool.name, &pool);
   }
   auto add = [&](const auto &declarations, bool isKernel) {
     for (const auto &declaration : declarations) {
@@ -1246,6 +1254,13 @@ ast::ValueType Validator::call(const ast::Expression &expr) {
   if (name == "tpu::alloc_hbm" || name == "tpu::alloc_vmem" ||
       name == "tpu::enqueue_dma" || name == "tpu::wait_dma")
     return tpuBuiltin(expr);
+  if (name == "resource::construct" || name == "resource::drop" ||
+      name.starts_with("resource::extract::") ||
+      name.starts_with("resource::update::"))
+    return resourceBuiltin(expr);
+  if (name == "accumulator::init" || name == "accumulator::update" ||
+      name.starts_with("accumulator::finalize::"))
+    return accumulatorBuiltin(expr);
   if (name.starts_with("channel::send::") || name.starts_with("channel::recv::"))
     return channelBuiltin(expr);
   if (name.starts_with("gpu::launch::") || name == "gpu::alloc" || name == "gpu::free" ||
@@ -1956,6 +1971,340 @@ ast::ValueType Validator::channelBuiltin(const ast::Expression &expr) {
   info.calleeKind = isSend ? "channel_send" : "channel_recv";
   info.calleeName = msgName;
   return result;
+}
+
+ast::ValueType Validator::resourceBuiltin(const ast::Expression &expr) {
+  const std::string name = expr.name.str();
+  if (expr.arguments.empty()) {
+    fail("call_arity", "`" + name + "` requires `@cx` context evidence", expr.location);
+  }
+  contextArgument(expr.arguments[0]);
+
+  auto resolveResourceState = [&](const ast::ValueType &handleType,
+                                  SourceLocation loc)
+      -> std::pair<const ast::ResourceDeclaration *,
+                   const ast::ResourceStateDeclaration *> {
+    if (handleType.ownership != ast::OwnershipQualifier::Own) {
+      fail("type_mismatch",
+           "`" + name + "` requires an owned resource handle", loc);
+    }
+    const std::string full = handleType.reference.name.str();
+    const auto resIt = states_.find(full);
+    if (resIt == states_.end()) {
+      fail("type_mismatch",
+           "`" + full + "` is not a declared resource state", loc);
+    }
+    const ast::ResourceDeclaration *res = resIt->second;
+    const std::string leaf = handleType.reference.name.components.back();
+    for (const auto &st : res->states) {
+      if (st.name == leaf) return {res, &st};
+    }
+    fail("type_mismatch", "unknown state `" + leaf + "` on resource `" +
+                              res->name.str() + "`",
+         loc);
+  };
+
+  if (name == "resource::construct") {
+    if (expr.arguments.size() < 3) {
+      fail("call_arity",
+           "`resource::construct` requires `(@cx; pool, slot_idx, field0, ...)`",
+           expr.location);
+    }
+    const auto &poolArg = expr.arguments[1];
+    if (poolArg.kind != ast::ExpressionKind::Reference ||
+        poolArg.name.components.size() != 1) {
+      fail("invalid_resource_pool",
+           "`resource::construct` second argument must name a declared `pool`",
+           poolArg.location);
+    }
+    const auto pIt = resourcePools_.find(poolArg.name.str());
+    if (pIt == resourcePools_.end()) {
+      fail("unknown_resource_pool",
+           "unknown resource pool `" + poolArg.name.str() + "`",
+           poolArg.location);
+    }
+    const ast::ResourcePoolDeclaration &pool = *pIt->second;
+    const auto rIt = resources_.find(pool.resourceType.name.str());
+    if (rIt == resources_.end() || rIt->second->states.empty()) {
+      fail("unknown_resource_pool_target",
+           "resource pool `" + pool.name + "` targets invalid resource",
+           poolArg.location);
+    }
+    const ast::ResourceDeclaration &res = *rIt->second;
+    const ast::ResourceStateDeclaration &entry = res.states.front();
+    if (expr.arguments.size() != 3 + entry.fields.size()) {
+      fail("call_arity",
+           "`resource::construct` for `" + res.name.str() + "::" + entry.name +
+               "` requires " + std::to_string(entry.fields.size()) +
+               " field initializer(s)",
+           expr.location);
+    }
+    analysis_.expressions[&poolArg].calleeKind = "resource_pool_ref";
+    match(expr.arguments[2], expression(expr.arguments[2]),
+          simpleType("index", expr.arguments[2].location));
+    for (std::size_t i = 0; i < entry.fields.size(); ++i) {
+      const auto &field = entry.fields[i];
+      const auto &argExpr = expr.arguments[3 + i];
+      const ast::ValueType actual = expression(argExpr);
+      const std::string fBase = field.type.reference.name.str();
+      if (fBase == "buffer" || fBase == "Buffer") {
+        // Abstract tile/buffer fields accept an `f32` fill constant or a span.
+        const std::string aBase = actual.reference.name.str();
+        if (aBase != "f32" && aBase != "gpu::span" && aBase != "host::span" &&
+            aBase != "gpu::shared_span") {
+          match(argExpr, actual, simpleType("f32", argExpr.location));
+        }
+      } else {
+        match(argExpr, actual, field.type);
+      }
+    }
+    ast::ValueType result;
+    result.location = expr.location;
+    result.ownership = ast::OwnershipQualifier::Own;
+    result.reference.location = expr.location;
+    result.reference.name = res.name;
+    result.reference.name.components.push_back(entry.name);
+    result.reference.arguments = pool.resourceType.arguments;
+    validateType(result);
+
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "resource_construct";
+    info.calleeName = name;
+    info.resourcePool = pool.name;
+    return result;
+  }
+
+  if (name == "resource::drop") {
+    if (expr.arguments.size() != 2) {
+      fail("call_arity", "`resource::drop` requires `(@cx; handle)`", expr.location);
+    }
+    const ast::ValueType handleType = expression(expr.arguments[1]);
+    const auto [res, st] = resolveResourceState(handleType, expr.arguments[1].location);
+    if (st->lifecycle != "droppable" && st->lifecycle != "terminal") {
+      fail("undroppable_resource_state",
+           "cannot `resource::drop` state `" + res->name.str() + "::" +
+               st->name + "` (mark it `droppable state` or `terminal state`)",
+           expr.location);
+    }
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "resource_drop";
+    info.calleeName = name;
+    return simpleType("void", expr.location);
+  }
+
+  if (name.starts_with("resource::extract::")) {
+    const std::string fieldName = name.substr(std::string("resource::extract::").size());
+    if (expr.arguments.size() != 2 && expr.arguments.size() != 3) {
+      fail("call_arity",
+           "`" + name + "` requires `(@cx; handle)` or `(@cx; handle, index)`",
+           expr.location);
+    }
+    ast::ValueType handleType;
+    if (expr.arguments[1].kind == ast::ExpressionKind::Reference) {
+      // Non-consuming read of the resource handle so it can still be dropped/transitioned.
+      Local &local = lookup(expr.arguments[1]);
+      handleType = local.type;
+      analysis_.expressions[&expr.arguments[1]].type = handleType;
+    } else {
+      handleType = expression(expr.arguments[1]);
+    }
+    const auto [res, st] = resolveResourceState(handleType, expr.arguments[1].location);
+    const ast::ResourceField *matchedField = nullptr;
+    for (const auto &f : st->fields) {
+      if (f.name == fieldName) {
+        matchedField = &f;
+        break;
+      }
+    }
+    if (!matchedField) {
+      fail("unknown_resource_field",
+           "state `" + res->name.str() + "::" + st->name + "` has no field `" +
+               fieldName + "`",
+           expr.location);
+    }
+    if (expr.arguments.size() == 3) {
+      match(expr.arguments[2], expression(expr.arguments[2]),
+            simpleType("index", expr.arguments[2].location));
+    }
+    ast::ValueType result = matchedField->type;
+    const std::string fBase = matchedField->type.reference.name.str();
+    if (fBase == "buffer" || fBase == "Buffer") {
+      result = simpleType("f32", expr.location);
+    }
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "resource_extract";
+    info.calleeName = name;
+    info.resourceField = fieldName;
+    return result;
+  }
+
+  if (name.starts_with("resource::update::")) {
+    const std::string fieldName = name.substr(std::string("resource::update::").size());
+    if (expr.arguments.size() != 3 && expr.arguments.size() != 4) {
+      fail("call_arity",
+           "`" + name +
+               "` requires `(@cx; handle, value)` or `(@cx; handle, value, index)`",
+           expr.location);
+    }
+    const ast::ValueType handleType = expression(expr.arguments[1]);
+    const auto [res, st] = resolveResourceState(handleType, expr.arguments[1].location);
+    const ast::ResourceField *matchedField = nullptr;
+    for (const auto &f : st->fields) {
+      if (f.name == fieldName) {
+        matchedField = &f;
+        break;
+      }
+    }
+    if (!matchedField) {
+      fail("unknown_resource_field",
+           "state `" + res->name.str() + "::" + st->name + "` has no field `" +
+               fieldName + "`",
+           expr.location);
+    }
+    ast::ValueType expectedVal = matchedField->type;
+    const std::string fBase = matchedField->type.reference.name.str();
+    if (fBase == "buffer" || fBase == "Buffer") {
+      expectedVal = simpleType("f32", expr.arguments[2].location);
+    }
+    match(expr.arguments[2], expression(expr.arguments[2]), expectedVal);
+    if (expr.arguments.size() == 4) {
+      match(expr.arguments[3], expression(expr.arguments[3]),
+            simpleType("index", expr.arguments[3].location));
+    }
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "resource_update";
+    info.calleeName = name;
+    info.resourceField = fieldName;
+    return handleType;
+  }
+
+  fail("unknown_operation", "unknown resource operation `" + name + "`", expr.location);
+}
+
+ast::ValueType Validator::accumulatorBuiltin(const ast::Expression &expr) {
+  const std::string name = expr.name.str();
+  if (expr.arguments.empty()) {
+    fail("call_arity", "`" + name + "` requires `@cx` context evidence", expr.location);
+  }
+  contextArgument(expr.arguments[0]);
+
+  auto resolveAccum = [&](const ast::ValueType &handleType, SourceLocation loc)
+      -> std::tuple<const ast::ResourceDeclaration *,
+                    const ast::ResourceStateDeclaration *,
+                    const ast::ResourceAccumulatorDeclaration *> {
+    if (handleType.ownership != ast::OwnershipQualifier::Own) {
+      fail("type_mismatch",
+           "`" + name + "` requires an owned accumulator resource handle", loc);
+    }
+    const std::string full = handleType.reference.name.str();
+    const auto resIt = states_.find(full);
+    if (resIt == states_.end()) {
+      fail("type_mismatch", "`" + full + "` is not a declared resource state", loc);
+    }
+    const ast::ResourceDeclaration *res = resIt->second;
+    const std::string leaf = handleType.reference.name.components.back();
+    const ast::ResourceStateDeclaration *st = nullptr;
+    for (const auto &s : res->states) {
+      if (s.name == leaf) {
+        st = &s;
+        break;
+      }
+    }
+    const ast::ResourceAccumulatorDeclaration *acc = nullptr;
+    for (const auto &a : res->accumulators) {
+      if (a.stateName == leaf) {
+        acc = &a;
+        break;
+      }
+    }
+    if (!st || !acc) {
+      fail("not_an_accumulator_state",
+           "state `" + full + "` does not declare an `accumulator` annotation",
+           loc);
+    }
+    return {res, st, acc};
+  };
+
+  if (name == "accumulator::init") {
+    if (expr.arguments.size() != 2) {
+      fail("call_arity", "`accumulator::init` requires `(@cx; handle)`", expr.location);
+    }
+    const ast::ValueType handleType = expression(expr.arguments[1]);
+    const auto [res, st, acc] = resolveAccum(handleType, expr.arguments[1].location);
+    (void)res;
+    (void)st;
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "accumulator_init";
+    info.calleeName = name;
+    info.accumulatorScope = acc->scope.str();
+    info.accumulatorOp = acc->op.empty() ? "add" : acc->op;
+    return handleType;
+  }
+
+  if (name == "accumulator::update") {
+    if (expr.arguments.size() != 3) {
+      fail("call_arity", "`accumulator::update` requires `(@cx; handle, delta)`",
+           expr.location);
+    }
+    const ast::ValueType handleType = expression(expr.arguments[1]);
+    const auto [res, st, acc] = resolveAccum(handleType, expr.arguments[1].location);
+    (void)res;
+    (void)st;
+    (void)acc;
+    const ast::ValueType deltaType = expression(expr.arguments[2]);
+    const std::string dName = deltaType.reference.name.str();
+    if (deltaType.ownership != ast::OwnershipQualifier::None ||
+        (!isInteger(dName) && !isFloating(dName))) {
+      fail("type_mismatch",
+           "`accumulator::update` delta must be a scalar numeric value",
+           expr.arguments[2].location);
+    }
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "accumulator_update";
+    info.calleeName = name;
+    return handleType;
+  }
+
+  if (name.starts_with("accumulator::finalize::")) {
+    const std::string targetState =
+        name.substr(std::string("accumulator::finalize::").size());
+    if (expr.arguments.size() != 2) {
+      fail("call_arity", "`" + name + "` requires `(@cx; handle)`", expr.location);
+    }
+    const ast::ValueType handleType = expression(expr.arguments[1]);
+    const auto [res, st, acc] = resolveAccum(handleType, expr.arguments[1].location);
+    (void)st;
+    const bool foundTarget = std::any_of(
+        res->states.begin(), res->states.end(),
+        [&](const ast::ResourceStateDeclaration &s) { return s.name == targetState; });
+    if (!foundTarget) {
+      fail("unknown_resource_state",
+           "resource `" + res->name.str() + "` has no target state `" +
+               targetState + "`",
+           expr.location);
+    }
+    ast::ValueType result = handleType;
+    result.location = expr.location;
+    result.reference.name = res->name;
+    result.reference.name.components.push_back(targetState);
+    validateType(result);
+
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "accumulator_finalize";
+    info.calleeName = name;
+    info.accumulatorScope = acc->scope.str();
+    info.accumulatorOp = acc->op.empty() ? "add" : acc->op;
+    return result;
+  }
+
+  fail("unknown_operation", "unknown accumulator operation `" + name + "`", expr.location);
 }
 
 ast::ValueType Validator::performExpr(const ast::Expression &expr) {

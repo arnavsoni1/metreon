@@ -35,6 +35,10 @@ ast::Module Parser::parseModule() {
       module.resources.push_back(parseResourceDeclaration());
       continue;
     }
+    if (current_.kind == lexer::TokenKind::Identifier && current_.text == "pool") {
+      module.resourcePools.push_back(parseResourcePoolDeclaration());
+      continue;
+    }
     if (current_.kind == lexer::TokenKind::KeywordKernel) {
       module.kernels.push_back(parseCallableDeclaration(true));
       continue;
@@ -125,6 +129,21 @@ ast::Statement Parser::parseStatement() {
     statement.kind = ast::StatementKind::Call;
     statement.expression = parsePerformExpression();
     expect(lexer::TokenKind::Semicolon, "`;` after perform statement");
+    return statement;
+  }
+  if (current_.kind == lexer::TokenKind::KeywordResource ||
+      current_.kind == lexer::TokenKind::KeywordAccumulator) {
+    ast::QualifiedName ns;
+    ns.location = current_.location;
+    ns.components.push_back(current_.text);
+    advance();
+    while (consume(lexer::TokenKind::ColonColon)) {
+      ns.components.push_back(
+          expect(lexer::TokenKind::Identifier, "an identifier after `::`").text);
+    }
+    statement.kind = ast::StatementKind::Call;
+    statement.expression = parseNamedExpression(std::move(ns));
+    expect(lexer::TokenKind::Semicolon, "`;` after a call");
     return statement;
   }
 
@@ -373,6 +392,18 @@ ast::Expression Parser::parsePrimary() {
   }
   if (current_.kind == lexer::TokenKind::Identifier && current_.text == "perform") {
     return parsePerformExpression();
+  }
+  if (current_.kind == lexer::TokenKind::KeywordResource ||
+      current_.kind == lexer::TokenKind::KeywordAccumulator) {
+    ast::QualifiedName ns;
+    ns.location = current_.location;
+    ns.components.push_back(current_.text);
+    advance();
+    while (consume(lexer::TokenKind::ColonColon)) {
+      ns.components.push_back(
+          expect(lexer::TokenKind::Identifier, "an identifier after `::`").text);
+    }
+    return parseNamedExpression(std::move(ns));
   }
   if (current_.kind == lexer::TokenKind::Identifier && current_.text != "infinity") {
     return parseNamedExpression(parseQualifiedName());
@@ -862,6 +893,25 @@ ast::ResourceDeclaration Parser::parseResourceDeclaration() {
       fail("parse.unterminated_resource",
            "expected `}` before the end of the resource declaration");
     }
+    if (current_.kind == lexer::TokenKind::Identifier &&
+        current_.text == "policy") {
+      advance();
+      const lexer::Token pol =
+          expect(lexer::TokenKind::Identifier, "a resource SoA policy name");
+      declaration.soaPolicy = pol.text;
+      expect(lexer::TokenKind::Semicolon, "`;` after resource policy");
+      continue;
+    }
+    if (current_.kind == lexer::TokenKind::Identifier &&
+        (current_.text == "droppable" || current_.text == "must_complete" ||
+         current_.text == "terminal")) {
+      const std::string life = current_.text;
+      advance();
+      ast::ResourceStateDeclaration st = parseResourceStateDeclaration();
+      st.lifecycle = life;
+      declaration.states.push_back(std::move(st));
+      continue;
+    }
     if (current_.kind == lexer::TokenKind::KeywordState) {
       declaration.states.push_back(parseResourceStateDeclaration());
       continue;
@@ -877,12 +927,48 @@ ast::ResourceDeclaration Parser::parseResourceDeclaration() {
       continue;
     }
     fail("parse.expected_resource_member",
-         "expected a state, accumulator, or transition declaration, found " +
+         "expected a policy, state, accumulator, or transition declaration, found " +
              std::string(lexer::tokenKindName(current_.kind)));
   }
   expect(lexer::TokenKind::RightBrace, "`}` after the resource body");
   consume(lexer::TokenKind::Semicolon);
   return declaration;
+}
+
+ast::ResourcePoolDeclaration Parser::parseResourcePoolDeclaration() {
+  const lexer::Token poolToken = expectWord("pool");
+  const lexer::Token name =
+      expect(lexer::TokenKind::Identifier, "a resource pool name");
+  expect(lexer::TokenKind::Colon, "`:` after resource pool name");
+  ast::ResourcePoolDeclaration decl;
+  decl.location = poolToken.location;
+  decl.name = name.text;
+  decl.resourceType = parseTypeReference();
+  expect(lexer::TokenKind::LeftBrace, "`{` before resource pool properties");
+  while (current_.kind != lexer::TokenKind::RightBrace) {
+    if (current_.kind == lexer::TokenKind::EndOfFile) {
+      fail("parse.unterminated_pool",
+           "expected `}` before the end of the resource pool declaration");
+    }
+    const lexer::Token prop =
+        expect(lexer::TokenKind::Identifier, "a resource pool property name");
+    const lexer::Token val =
+        expect(lexer::TokenKind::IntegerLiteral, "an integer value for `" + prop.text + "`");
+    const std::int64_t parsed = std::stoll(val.text);
+    if (prop.text == "capacity") {
+      decl.capacity = parsed;
+    } else if (prop.text == "tile_extent") {
+      decl.tileExtent = parsed;
+    } else {
+      fail("parse.unknown_pool_property",
+           "unknown resource pool property `" + prop.text +
+               "` (expected `capacity` or `tile_extent`)");
+    }
+    expect(lexer::TokenKind::Semicolon, "`;` after resource pool property");
+  }
+  expect(lexer::TokenKind::RightBrace, "`}` after resource pool properties");
+  consume(lexer::TokenKind::Semicolon);
+  return decl;
 }
 
 ast::ResourceAccumulatorDeclaration
@@ -894,10 +980,18 @@ Parser::parseResourceAccumulatorDeclaration() {
   expect(lexer::TokenKind::LeftParen,
          "`(` after the accumulator state name");
   ast::QualifiedName scope = parseQualifiedName();
+  std::string op;
+  if (consume(lexer::TokenKind::Comma)) {
+    const lexer::Token opTok = expect(
+        lexer::TokenKind::Identifier,
+        "an accumulator reduction operator (`add`, `mul`, `min`, or `max`)");
+    op = opTok.text;
+  }
   expect(lexer::TokenKind::RightParen, "`)` after the accumulator scope");
   expect(lexer::TokenKind::Semicolon, "`;` after the accumulator declaration");
   return ast::ResourceAccumulatorDeclaration{
-      state.text, std::move(scope), state.location, accumulatorToken.location};
+      state.text, std::move(scope), std::move(op), state.location,
+      accumulatorToken.location};
 }
 
 ast::ResourceStateDeclaration Parser::parseResourceStateDeclaration() {
@@ -944,6 +1038,16 @@ Parser::parseResourceTransitionDeclaration() {
   }
 
   parseWhereClauses(declaration.allowsClauses, declaration.outlivesClauses);
+
+  if (current_.kind == lexer::TokenKind::Identifier &&
+      current_.text == "impl") {
+    advance();
+    const lexer::Token implTok = expect(
+        lexer::TokenKind::Identifier,
+        "a transition implementation kind (`async_copy_issue`, "
+        "`async_copy_wait`, `repack`, or `accumulator_commit`)");
+    declaration.implKind = implTok.text;
+  }
 
   expect(lexer::TokenKind::Semicolon, "`;` after the transition");
   return declaration;

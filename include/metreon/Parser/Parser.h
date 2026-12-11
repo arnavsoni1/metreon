@@ -27,6 +27,7 @@ private:
   lexer::Token expectWord(const std::string &word);
   ast::ContextDeclaration parseContextDeclaration();
   ast::ResourceDeclaration parseResourceDeclaration();
+  ast::ResourcePoolDeclaration parseResourcePoolDeclaration();
   ast::EffectDeclaration parseEffectDeclaration();
   ast::EffectOperationDeclaration parseEffectOperationDeclaration();
   ast::HandlerDeclaration parseHandlerDeclaration();

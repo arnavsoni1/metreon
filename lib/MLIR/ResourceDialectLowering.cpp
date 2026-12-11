@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/APFloat.h"
@@ -266,10 +267,82 @@ class ResourceDialectLowerer {
     }
   }
 
+  bool isUnsignedType(const std::string &typeText) const {
+    return Syntax::valueType(typeText).reference.name.str().starts_with('u');
+  }
+
+  Value emitUnary(const graphir::CallableOperation &op, Value operand,
+                  Location opLoc) {
+    const std::string kind = requiredAttr(op.attributes, "operator");
+    if (kind == "+") return operand;
+    if (kind == "!") {
+      Value one = builder.create<arith::ConstantOp>(opLoc, operand.getType(),
+                                                    builder.getBoolAttr(true));
+      return builder.create<arith::XOrIOp>(opLoc, operand, one);
+    }
+    if (kind == "-") {
+      if (isa<FloatType>(operand.getType()))
+        return builder.create<arith::NegFOp>(opLoc, operand);
+      Value zero = builder.create<arith::ConstantOp>(
+          opLoc, operand.getType(), builder.getZeroAttr(operand.getType()));
+      return builder.create<arith::SubIOp>(opLoc, zero, operand);
+    }
+    fail("unsupported unary operator `" + kind + "` in resource dialect lowering");
+  }
+
+  Value emitBinary(const graphir::CallableOperation &op, Value left, Value right,
+                   const std::string &operandSourceType, Location opLoc) {
+    if (left.getType() != right.getType())
+      fail("binary operand types disagree in resource dialect lowering");
+    const std::string kind = requiredAttr(op.attributes, "operator");
+    const bool floating = isa<FloatType>(left.getType());
+    const bool isUnsigned = isUnsignedType(operandSourceType);
+    if (floating) {
+      if (kind == "+") return builder.create<arith::AddFOp>(opLoc, left, right);
+      if (kind == "-") return builder.create<arith::SubFOp>(opLoc, left, right);
+      if (kind == "*") return builder.create<arith::MulFOp>(opLoc, left, right);
+      if (kind == "/") return builder.create<arith::DivFOp>(opLoc, left, right);
+      arith::CmpFPredicate pred;
+      if (kind == "==") pred = arith::CmpFPredicate::OEQ;
+      else if (kind == "!=") pred = arith::CmpFPredicate::UNE;
+      else if (kind == "<") pred = arith::CmpFPredicate::OLT;
+      else if (kind == "<=") pred = arith::CmpFPredicate::OLE;
+      else if (kind == ">") pred = arith::CmpFPredicate::OGT;
+      else if (kind == ">=") pred = arith::CmpFPredicate::OGE;
+      else fail("unsupported floating binary operator `" + kind + "`");
+      return builder.create<arith::CmpFOp>(opLoc, pred, left, right);
+    }
+    if (kind == "+") return builder.create<arith::AddIOp>(opLoc, left, right);
+    if (kind == "-") return builder.create<arith::SubIOp>(opLoc, left, right);
+    if (kind == "*") return builder.create<arith::MulIOp>(opLoc, left, right);
+    if (kind == "/") {
+      return isUnsigned
+                 ? Value(builder.create<arith::DivUIOp>(opLoc, left, right))
+                 : Value(builder.create<arith::DivSIOp>(opLoc, left, right));
+    }
+    if (kind == "%") {
+      return isUnsigned
+                 ? Value(builder.create<arith::RemUIOp>(opLoc, left, right))
+                 : Value(builder.create<arith::RemSIOp>(opLoc, left, right));
+    }
+    arith::CmpIPredicate pred;
+    if (kind == "==") pred = arith::CmpIPredicate::eq;
+    else if (kind == "!=") pred = arith::CmpIPredicate::ne;
+    else if (kind == "<") pred = isUnsigned ? arith::CmpIPredicate::ult : arith::CmpIPredicate::slt;
+    else if (kind == "<=") pred = isUnsigned ? arith::CmpIPredicate::ule : arith::CmpIPredicate::sle;
+    else if (kind == ">") pred = isUnsigned ? arith::CmpIPredicate::ugt : arith::CmpIPredicate::sgt;
+    else if (kind == ">=") pred = isUnsigned ? arith::CmpIPredicate::uge : arith::CmpIPredicate::sge;
+    else fail("unsupported integer binary operator `" + kind + "`");
+    return builder.create<arith::CmpIOp>(opLoc, pred, left, right);
+  }
+
   void lowerOpList(const std::vector<graphir::CallableOperation> &ops,
                    const graphir::ContextMetadataRef &ambient,
                    const std::string &ownerResource, bool isTransitionBody,
                    std::map<graphir::CallableValueId, Value> &values,
+                   std::map<graphir::CallableValueId, std::string> &valueTypes,
+                   std::set<graphir::CallableValueId> &mutableSlots,
+                   SmallVector<Attribute> &loopContexts,
                    bool &terminated) {
     auto getVal = [&](graphir::CallableValueId id) -> Value {
       auto it = values.find(id);
@@ -285,12 +358,16 @@ class ResourceDialectLowerer {
       const Location opLoc = loc(op.location);
       const graphir::ContextMetadataRef effective =
           op.context ? op.context : ambient;
+      if (auto tIt = op.attributes.find("type"); tIt != op.attributes.end()) {
+        valueTypes[op.id] = tIt->second;
+      }
 
       switch (op.kind) {
       case graphir::CallableOperationKind::ContextRegion:
-      case graphir::CallableOperationKind::Block: {
+      case graphir::CallableOperationKind::Block:
+      case graphir::CallableOperationKind::LifetimeScope: {
         lowerOpList(op.body, effective, ownerResource, isTransitionBody, values,
-                    terminated);
+                    valueTypes, mutableSlots, loopContexts, terminated);
         break;
       }
       case graphir::CallableOperationKind::Literal: {
@@ -301,7 +378,27 @@ class ResourceDialectLowerer {
         break;
       }
       case graphir::CallableOperationKind::Variable: {
-        if (!op.operands.empty()) {
+        const bool isMutSlot =
+            op.attributes.contains("mutable_local") &&
+            op.attributes.at("mutable_local") == "true";
+        if (isMutSlot) {
+          Type elemTy = resolveType(requiredAttr(op.attributes, "type"), ownerResource);
+          Value slot = builder.create<memref::AllocaOp>(
+              opLoc, MemRefType::get({}, elemTy));
+          if (!op.operands.empty()) {
+            builder.create<memref::StoreOp>(opLoc, getVal(op.operands[0]), slot,
+                                            ValueRange{});
+          } else if (op.attributes.contains("initializer.kind") &&
+                     op.attributes.contains("initializer.value")) {
+            Value initVal = emitConstant(
+                requiredAttr(op.attributes, "type"),
+                op.attributes.at("initializer.kind"),
+                op.attributes.at("initializer.value"), opLoc);
+            builder.create<memref::StoreOp>(opLoc, initVal, slot, ValueRange{});
+          }
+          mutableSlots.insert(op.id);
+          values[op.id] = slot;
+        } else if (!op.operands.empty()) {
           values[op.id] = getVal(op.operands[0]);
         } else if (op.attributes.contains("initializer.kind") &&
                    op.attributes.contains("initializer.value")) {
@@ -315,13 +412,110 @@ class ResourceDialectLowerer {
       case graphir::CallableOperationKind::Load: {
         if (op.operands.size() != 1)
           fail("GraphIR load requires one operand");
-        values[op.id] = getVal(op.operands[0]);
+        if (mutableSlots.contains(op.operands[0])) {
+          values[op.id] = builder.create<memref::LoadOp>(
+              opLoc, getVal(op.operands[0]), ValueRange{});
+        } else {
+          values[op.id] = getVal(op.operands[0]);
+        }
         break;
       }
       case graphir::CallableOperationKind::Assign: {
         if (op.operands.size() != 2)
           fail("GraphIR assign requires target and value operands");
-        values[op.operands[0]] = getVal(op.operands[1]);
+        if (mutableSlots.contains(op.operands[0])) {
+          builder.create<memref::StoreOp>(opLoc, getVal(op.operands[1]),
+                                          getVal(op.operands[0]), ValueRange{});
+        } else {
+          values[op.operands[0]] = getVal(op.operands[1]);
+        }
+        break;
+      }
+      case graphir::CallableOperationKind::Unary: {
+        values[op.id] = emitUnary(op, getVal(op.operands.at(0)), opLoc);
+        break;
+      }
+      case graphir::CallableOperationKind::Binary: {
+        const std::string opSrcTy =
+            valueTypes.contains(op.operands.at(0))
+                ? valueTypes.at(op.operands.at(0))
+                : requiredAttr(op.attributes, "type");
+        values[op.id] = emitBinary(op, getVal(op.operands.at(0)),
+                                   getVal(op.operands.at(1)), opSrcTy, opLoc);
+        break;
+      }
+      case graphir::CallableOperationKind::If: {
+        bool condTerm = false;
+        lowerOpList(op.condition, effective, ownerResource, isTransitionBody,
+                    values, valueTypes, mutableSlots, loopContexts, condTerm);
+        Value cond = getVal(op.operands.at(0));
+        auto ifOp =
+            builder.create<scf::IfOp>(opLoc, cond, !op.alternative.empty());
+        {
+          OpBuilder::InsertionGuard guard(builder);
+          builder.setInsertionPointToStart(&ifOp.getThenRegion().front());
+          auto thenVals = values;
+          auto thenTypes = valueTypes;
+          bool thenTerm = false;
+          lowerOpList(op.body, effective, ownerResource, isTransitionBody,
+                      thenVals, thenTypes, mutableSlots, loopContexts, thenTerm);
+        }
+        if (!op.alternative.empty()) {
+          OpBuilder::InsertionGuard guard(builder);
+          builder.setInsertionPointToStart(&ifOp.getElseRegion().front());
+          auto elseVals = values;
+          auto elseTypes = valueTypes;
+          bool elseTerm = false;
+          lowerOpList(op.alternative, effective, ownerResource, isTransitionBody,
+                      elseVals, elseTypes, mutableSlots, loopContexts, elseTerm);
+        }
+        break;
+      }
+      case graphir::CallableOperationKind::For:
+      case graphir::CallableOperationKind::While: {
+        if (op.loopContext) {
+          SymbolRefAttr lcRef = contextRef(op.loopContext);
+          if (std::none_of(loopContexts.begin(), loopContexts.end(),
+                           [&](Attribute a) { return a == lcRef; })) {
+            loopContexts.push_back(lcRef);
+          }
+        }
+        bool initTerm = false;
+        lowerOpList(op.initialization, effective, ownerResource, isTransitionBody,
+                    values, valueTypes, mutableSlots, loopContexts, initTerm);
+        auto whileOp =
+            builder.create<scf::WhileOp>(opLoc, TypeRange{}, ValueRange{});
+        {
+          OpBuilder::InsertionGuard guard(builder);
+          Block *beforeBlk = builder.createBlock(&whileOp.getBefore());
+          builder.setInsertionPointToStart(beforeBlk);
+          auto beforeVals = values;
+          auto beforeTypes = valueTypes;
+          bool beforeTerm = false;
+          lowerOpList(op.condition, effective, ownerResource, isTransitionBody,
+                      beforeVals, beforeTypes, mutableSlots, loopContexts,
+                      beforeTerm);
+          auto condIt = beforeVals.find(op.operands.at(0));
+          if (condIt == beforeVals.end())
+            fail("loop condition value missing in resource dialect lowering");
+          builder.create<scf::ConditionOp>(opLoc, condIt->second, ValueRange{});
+        }
+        {
+          OpBuilder::InsertionGuard guard(builder);
+          Block *afterBlk = builder.createBlock(&whileOp.getAfter());
+          builder.setInsertionPointToStart(afterBlk);
+          auto bodyVals = values;
+          auto bodyTypes = valueTypes;
+          bool bodyTerm = false;
+          lowerOpList(op.body, effective, ownerResource, isTransitionBody,
+                      bodyVals, bodyTypes, mutableSlots, loopContexts, bodyTerm);
+          if (!bodyTerm) {
+            lowerOpList(op.step, effective, ownerResource, isTransitionBody,
+                        bodyVals, bodyTypes, mutableSlots, loopContexts,
+                        bodyTerm);
+          }
+          builder.create<scf::YieldOp>(opLoc);
+        }
         break;
       }
       case graphir::CallableOperationKind::ResourceConstruct: {
@@ -438,18 +632,60 @@ class ResourceDialectLowerer {
       }
       case graphir::CallableOperationKind::Call: {
         const auto kindIt = op.attributes.find("callee_kind");
-        if (kindIt == op.attributes.end() || kindIt->second != "transition")
-          fail("unsupported non-transition call `" + op.name +
-               "` in resource-to-Metreon dialect lowering");
-        SmallVector<Value> args;
-        for (auto argId : op.operands) args.push_back(getVal(argId));
-        Type resTy =
-            resolveType(requiredAttr(op.attributes, "type"), ownerResource);
-        auto trOp = builder.create<TransitionOp>(
-            opLoc, resTy, transitionSymbolRef(op.name), args,
-            builder.getArrayAttr({}), contextRef(effective));
-        values[op.id] = trOp.getSuccessor();
-        break;
+        const std::string cKind =
+            kindIt == op.attributes.end() ? "" : kindIt->second;
+        if (cKind == "transition") {
+          SmallVector<Value> args;
+          for (auto argId : op.operands) args.push_back(getVal(argId));
+          Type resTy =
+              resolveType(requiredAttr(op.attributes, "type"), ownerResource);
+          auto trOp = builder.create<TransitionOp>(
+              opLoc, resTy, transitionSymbolRef(op.name), args,
+              builder.getArrayAttr({}), contextRef(effective));
+          values[op.id] = trOp.getSuccessor();
+          break;
+        }
+        if (cKind == "gpu_builtin") {
+          SymbolRefAttr ctxRef = contextRef(effective);
+          if (!ctxRef)
+            fail("GPU builtin `" + op.name + "` requires nominal execution context");
+          std::string kindName;
+          if (op.name == "gpu::global_id") kindName = "global_id";
+          else if (op.name == "gpu::thread_id") kindName = "thread_id";
+          else if (op.name == "gpu::block_id") kindName = "block_id";
+          else if (op.name == "gpu::block_dim") kindName = "block_dim";
+          else if (op.name == "gpu::barrier") kindName = "barrier";
+          else if (op.name == "gpu::warp_barrier") kindName = "warp_barrier";
+          else if (op.name == "gpu::load") kindName = "load";
+          else if (op.name == "gpu::store") kindName = "store";
+          else fail("unsupported GPU builtin `" + op.name + "` in resource dialect lowering");
+          SmallVector<Value> args;
+          for (auto argId : op.operands) args.push_back(getVal(argId));
+          Type resTy =
+              resolveType(requiredAttr(op.attributes, "type"), ownerResource);
+          SmallVector<Type> resTypes;
+          if (!isa<NoneType>(resTy)) resTypes.push_back(resTy);
+          auto intr = builder.create<DeviceIntrinsicOp>(
+              opLoc, resTypes, builder.getStringAttr(kindName), ctxRef, args);
+          if (!resTypes.empty()) values[op.id] = intr.getResult(0);
+          break;
+        }
+        if (cKind == "procedure") {
+          SmallVector<Value> args;
+          for (auto argId : op.operands) args.push_back(getVal(argId));
+          Type resTy =
+              resolveType(requiredAttr(op.attributes, "type"), ownerResource);
+          SmallVector<Type> resTypes;
+          if (!isa<NoneType>(resTy)) resTypes.push_back(resTy);
+          auto callOp = builder.create<func::CallOp>(
+              opLoc, builder.getStringAttr(op.name), resTypes, args);
+          if (effective)
+            callOp->setAttr("metreon.context", contextRef(effective));
+          if (!resTypes.empty()) values[op.id] = callOp.getResult(0);
+          break;
+        }
+        fail("unsupported call `" + op.name + "` (kind=" + cKind +
+             ") in resource-to-Metreon dialect lowering");
       }
       case graphir::CallableOperationKind::AsyncIssue: {
         if (op.operands.size() != 2)
@@ -525,9 +761,15 @@ class ResourceDialectLowerer {
         fail("transition body missing runtime parameter bindings");
 
       builder.setInsertionPointToEnd(entry);
+      std::map<graphir::CallableValueId, std::string> valueTypes;
+      for (const auto &p : edge.bodyParameters) {
+        if (p.id) valueTypes[*p.id] = p.type;
+      }
+      std::set<graphir::CallableValueId> mutableSlots;
+      SmallVector<Attribute> loopContexts;
       bool terminated = false;
       lowerOpList(edge.body, ambient, rName, /*isTransitionBody=*/true, values,
-                  terminated);
+                  valueTypes, mutableSlots, loopContexts, terminated);
       if (!terminated)
         fail("transition body `" + tName + "` must end with a return");
     };
@@ -585,23 +827,60 @@ class ResourceDialectLowerer {
 
       Block *entry = fn.addEntryBlock();
       std::map<graphir::CallableValueId, Value> values;
+      std::map<graphir::CallableValueId, std::string> valueTypes;
+      std::set<graphir::CallableValueId> mutableSlots;
+      SmallVector<Attribute> loopContexts;
       std::size_t argIdx = 0;
       for (const auto &p : cg.parameters()) {
         if (p.context) continue;
         if (!p.id) fail("runtime callable parameter missing value ID");
         values[*p.id] = entry->getArgument(argIdx++);
+        valueTypes[*p.id] = p.type;
       }
 
       builder.setInsertionPointToEnd(entry);
       bool terminated = false;
       lowerOpList(cg.body(), cg.context(), /*ownerResource=*/{},
-                  /*isTransitionBody=*/false, values, terminated);
+                  /*isTransitionBody=*/false, values, valueTypes, mutableSlots,
+                  loopContexts, terminated);
       if (!terminated) {
         if (!results.empty())
           fail("non-void callable `" + cg.name() + "` missing return");
         builder.create<func::ReturnOp>(loc(cg.location()));
       }
+      if (!loopContexts.empty()) {
+        fn->setAttr("metreon.loop_contexts", builder.getArrayAttr(loopContexts));
+      }
 
+      SmallVector<Attribute> paramAttrs, resultAttrs;
+      std::size_t rtIdx = 0;
+      for (const auto &p : cg.parameters()) {
+        if (p.context) continue;
+        const auto parsed = Syntax::valueType(p.type);
+        const std::string ownStr =
+            parsed.ownership == ast::OwnershipQualifier::Own ? "own" : "none";
+        paramAttrs.push_back(builder.getDictionaryAttr(
+            {builder.getNamedAttr("name", builder.getStringAttr(p.name)),
+             builder.getNamedAttr("type", TypeAttr::get(inputs[rtIdx++])),
+             builder.getNamedAttr("ownership", builder.getStringAttr(ownStr)),
+             builder.getNamedAttr("source_type", application(parsed.reference))}));
+      }
+      if (!results.empty()) {
+        const auto parsedRet = Syntax::valueType(retTypeText);
+        const std::string ownStr =
+            parsedRet.ownership == ast::OwnershipQualifier::Own ? "own" : "none";
+        resultAttrs.push_back(builder.getDictionaryAttr(
+            {builder.getNamedAttr("name", builder.getStringAttr("")),
+             builder.getNamedAttr("type", TypeAttr::get(results[0])),
+             builder.getNamedAttr("ownership", builder.getStringAttr(ownStr)),
+             builder.getNamedAttr("source_type",
+                                  application(parsedRet.reference))}));
+      }
+      contractOp->setAttr("function_type", TypeAttr::get(fn.getFunctionType()));
+      contractOp->setAttr("parameter_attrs", builder.getArrayAttr(paramAttrs));
+      contractOp->setAttr("result_attrs", builder.getArrayAttr(resultAttrs));
+      contractOp->setAttr("deferred_body", builder.getArrayAttr({}));
+      contractOp->setAttr("deferred_cfg", builder.getArrayAttr({}));
       auto ref = SymbolRefAttr::get(
           context, "__metreon_resource_bodies",
           {FlatSymbolRefAttr::get(context, fnSymName)});
@@ -638,6 +917,7 @@ public:
     context->getOrLoadDialect<func::FuncDialect>();
     context->getOrLoadDialect<arith::ArithDialect>();
     context->getOrLoadDialect<memref::MemRefDialect>();
+    context->getOrLoadDialect<scf::SCFDialect>();
   }
 
   LogicalResult run() {

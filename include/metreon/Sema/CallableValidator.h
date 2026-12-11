@@ -22,6 +22,11 @@ struct ExpressionInfo {
   bool isMutableBorrow = false;
   std::optional<std::string> loanLifetime;
   std::vector<std::string> loanedBuffers;
+  // Executable resource & accumulator metadata resolved by Sema.
+  std::string resourcePool;
+  std::string resourceField;
+  std::string accumulatorScope;
+  std::string accumulatorOp;
 };
 
 struct CallableAnalysis {

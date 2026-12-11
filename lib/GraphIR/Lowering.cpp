@@ -199,21 +199,35 @@ void lowerResources(const ast::Module &sourceModule, Module &module) {
       resAttrs.emplace("lifetime_parameters",
                        joinTransitionParameters(resource.lifetimeParameters));
     }
+    if (!resource.soaPolicy.empty()) {
+      resAttrs.emplace("soa_policy", resource.soaPolicy);
+    }
     ResourceGraph &graph = module.addResourceGraph(
         resource.name.str(), std::move(resAttrs), resource.location);
     ResourceStateMap states;
     std::unordered_map<std::string, std::string> accumulatorScopes;
+    std::unordered_map<std::string, std::string> accumulatorOps;
     for (const ast::ResourceAccumulatorDeclaration &accumulator :
          resource.accumulators) {
       accumulatorScopes.emplace(accumulator.stateName, accumulator.scope.str());
+      if (!accumulator.op.empty()) {
+        accumulatorOps.emplace(accumulator.stateName, accumulator.op);
+      }
     }
 
     for (const ast::ResourceStateDeclaration &state : resource.states) {
       std::map<std::string, std::string> attributes = {
           {"field_count", std::to_string(state.fields.size())}};
+      if (!state.lifecycle.empty()) {
+        attributes.emplace("lifecycle", state.lifecycle);
+      }
       const auto accumulator = accumulatorScopes.find(state.name);
       if (accumulator != accumulatorScopes.end()) {
         attributes.emplace("accumulator", accumulator->second);
+      }
+      const auto accOp = accumulatorOps.find(state.name);
+      if (accOp != accumulatorOps.end()) {
+        attributes.emplace("accumulator_op", accOp->second);
       }
       for (std::size_t index = 0; index < state.fields.size(); ++index) {
         const std::string prefix = "field." + std::to_string(index) + ".";
@@ -261,10 +275,27 @@ void lowerResources(const ast::Module &sourceModule, Module &module) {
                 ? "declared by await modifier"
                 : joinAllowsClauses(transition.allowsClauses));
       }
+      if (!transition.implKind.empty()) {
+        attributes.emplace("implementation.kind", transition.implKind);
+      }
 
       graph.addTransition(states.at(sourceState), states.at(targetState),
                           std::move(attributes), transition.location);
     }
+  }
+
+  for (const ast::ResourcePoolDeclaration &pool : sourceModule.resourcePools) {
+    std::int64_t addrSpace = 0;
+    if (!pool.resourceType.arguments.empty()) {
+      const std::string sp = pool.resourceType.arguments.front().str();
+      if (sp == "gpu::shared") addrSpace = 3;
+      else if (sp == "gpu::global") addrSpace = 1;
+      else if (sp == "gpu::private") addrSpace = 5;
+      else addrSpace = 0;
+    }
+    module.addResourcePool(ResourcePoolDefinition{
+        pool.name, "", pool.resourceType.name.str(), addrSpace, pool.capacity,
+        pool.tileExtent, pool.location});
   }
 }
 
@@ -354,7 +385,8 @@ private:
   std::optional<CallableValueId> lowerExpression(
       const ast::Expression &expression, std::vector<CallableOperation> &body) {
     const auto &info = analysis_.expressions.at(&expression);
-    if (expression.kind == ast::ExpressionKind::ContextReference) {
+    if (expression.kind == ast::ExpressionKind::ContextReference ||
+        info.calleeKind == "resource_pool_ref") {
       return std::nullopt;
     }
     if (expression.kind == ast::ExpressionKind::Reference) {
@@ -474,6 +506,13 @@ private:
       else if (info.calleeKind == "borrow_view") opKind = CallableOperationKind::BorrowView;
       else if (info.calleeKind == "loan_acquire") opKind = CallableOperationKind::LoanAcquire;
       else if (info.calleeKind == "loan_release") opKind = CallableOperationKind::LoanRelease;
+      else if (info.calleeKind == "resource_construct") opKind = CallableOperationKind::ResourceConstruct;
+      else if (info.calleeKind == "resource_extract") opKind = CallableOperationKind::ResourceFieldRead;
+      else if (info.calleeKind == "resource_update") opKind = CallableOperationKind::ResourceFieldWrite;
+      else if (info.calleeKind == "resource_drop") opKind = CallableOperationKind::ResourceDrop;
+      else if (info.calleeKind == "accumulator_init") opKind = CallableOperationKind::AccumulatorInit;
+      else if (info.calleeKind == "accumulator_update") opKind = CallableOperationKind::AccumulatorUpdate;
+      else if (info.calleeKind == "accumulator_finalize") opKind = CallableOperationKind::AccumulatorFinalize;
       else opKind = CallableOperationKind::Call;
     } else if (expression.kind == ast::ExpressionKind::Binary) {
       opKind = CallableOperationKind::Binary;
@@ -489,6 +528,19 @@ private:
       operation.attributes.emplace("callee_kind", info.calleeKind);
       operation.attributes.emplace("effects", joinTypeReferences(info.effects));
       operation.attributes.emplace("await", info.isAwait ? "true" : "false");
+      if (!info.resourcePool.empty()) {
+        operation.attributes.emplace("pool", info.resourcePool);
+        operation.attributes.emplace("has_slot_index", "true");
+      }
+      if (!info.resourceField.empty()) {
+        operation.attributes.emplace("field_name", info.resourceField);
+      }
+      if (!info.accumulatorScope.empty()) {
+        operation.attributes.emplace("scope", info.accumulatorScope);
+      }
+      if (!info.accumulatorOp.empty()) {
+        operation.attributes.emplace("op", info.accumulatorOp);
+      }
       if (info.lifetimeName) {
         operation.attributes.emplace("lifetime", *info.lifetimeName);
       }
