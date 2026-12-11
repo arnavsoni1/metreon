@@ -54,6 +54,7 @@ set(METREON_ROCQ_AUDIT_LOG "${METREON_ROCQ_BIN}/axiom_audit.log")
 set(METREON_ROCQ_VFILES
     "${METREON_ROCQ_SRC}/protocol/BoundedQueueValidator.v"
     "${METREON_ROCQ_SRC}/memory/MemorySafetyValidator.v"
+    "${METREON_ROCQ_SRC}/effects/EffectSoundnessValidator.v"
     "${METREON_ROCQ_SRC}/gpu/ContextTypestate.v"
     "${METREON_ROCQ_SRC}/gpu/SIMTUniformity.v"
     "${METREON_ROCQ_SRC}/gpu/MemoryAccessProtocol.v"
@@ -70,6 +71,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${METREON_ROCQ_SRC}" "${METREON_ROCQ_BIN}"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/protocol/BoundedQueueValidator.v"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/memory/MemorySafetyValidator.v"
+    COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/effects/EffectSoundnessValidator.v"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/ContextTypestate.v"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/SIMTUniformity.v"
     COMMAND "${METREON_COQC}" -Q "${METREON_ROCQ_BIN}" Metreon "${METREON_ROCQ_BIN}/gpu/MemoryAccessProtocol.v"
@@ -138,6 +140,8 @@ add_library(metreon_frontend
     lib/GraphIR/Passes/ContextHoisting.cpp
     lib/GraphIR/Passes/FusionLegality.cpp
     lib/GraphIR/Passes/HandlerSpecialization.cpp
+    lib/GraphIR/Passes/AbortiveHandlerLowering.cpp
+    lib/GraphIR/Passes/OneShotCoroutineLowering.cpp
     lib/Lexer/Lexer.cpp
     lib/Parser/Parser.cpp
     lib/Parser/CompositionParser.cpp
@@ -145,11 +149,13 @@ add_library(metreon_frontend
     lib/Sema/CallableValidator.cpp
     lib/Sema/CompositionValidator.cpp
     lib/Sema/EffectValidator.cpp
+    lib/Sema/StdlibEffects.cpp
     lib/Verification/GPUProfile.cpp
     lib/Verification/GPUOwnershipAndLoans.cpp
     lib/Verification/GPUMemoryAccessProtocol.cpp
     lib/Verification/Behavioral.cpp
     lib/Verification/CertifiedWitness.cpp
+    lib/Verification/EffectSoundnessWitness.cpp
 )
 
 target_include_directories(metreon_frontend
@@ -296,6 +302,23 @@ if(BUILD_TESTING)
         target_link_libraries(metreon_handler_specialization_tests PRIVATE metreon_aot MLIRParser)
         metreon_enable_warnings(metreon_handler_specialization_tests)
         add_test(NAME metreon.eff.handler_specialization COMMAND metreon_handler_specialization_tests)
+
+        add_executable(metreon_stdlib_effect_handlers_tests tests/StdlibEffectHandlersTests.cpp)
+        target_link_libraries(metreon_stdlib_effect_handlers_tests PRIVATE metreon_aot MLIRParser)
+        metreon_enable_warnings(metreon_stdlib_effect_handlers_tests)
+        add_test(NAME metreon.eff.stdlib_handlers COMMAND metreon_stdlib_effect_handlers_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/stdlib/effects.mtr)
+
+        add_executable(metreon_class2_class3_handlers_tests tests/Class2And3HandlersTests.cpp)
+        target_link_libraries(metreon_class2_class3_handlers_tests PRIVATE metreon_aot metreon_host_lowering MLIRParser)
+        metreon_enable_warnings(metreon_class2_class3_handlers_tests)
+        add_test(NAME metreon.eff.class2_class3_handlers COMMAND metreon_class2_class3_handlers_tests)
+
+        add_executable(metreon_cross_backend_rocq_effects_tests tests/CrossBackendAndRocqEffectsTests.cpp)
+        target_link_libraries(metreon_cross_backend_rocq_effects_tests PRIVATE metreon_aot metreon_host_lowering MLIRParser)
+        metreon_enable_warnings(metreon_cross_backend_rocq_effects_tests)
+        add_test(NAME metreon.eff.cross_backend_and_rocq COMMAND metreon_cross_backend_rocq_effects_tests
+            ${METREON_ROCQ_AUDIT_LOG})
 
         add_executable(metreon_host_execution_tests tests/HostExecutionTests.cpp)
         target_link_libraries(metreon_host_execution_tests PRIVATE metreon_aot MLIRParser)

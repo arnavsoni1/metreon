@@ -34,6 +34,22 @@ public:
   void run(Module &module) const;
 };
 
+// EFF-3: Lowers Class 2 abortive handlers (`Error`, `OOM`, etc.) to structured
+// early-exit conditionals with deterministic unwind across inner lifetime and
+// auto-await scopes (plus cross-procedure inlining of aborting callees).
+class AbortiveHandlerLoweringPass {
+public:
+  void run(Module &module) const;
+};
+
+// EFF-3: Lowers Class 3 linear one-shot coroutine/generator handlers (`Yield`,
+// `PipelineStage`, etc.) to synthesized `metreon.resource` FSM descriptors and
+// zero-heap stackless `While` (`scf.while`) state machines.
+class OneShotCoroutineLoweringPass {
+public:
+  void run(Module &module) const;
+};
+
 void runDefaultPipeline(Module &module);
 
 } // namespace metreon::graphir::passes

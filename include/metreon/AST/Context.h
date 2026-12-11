@@ -155,6 +155,7 @@ struct VariableDeclaration {
 struct HandlerBinding {
   std::string effectAlias;
   QualifiedName handlerName;
+  std::vector<TypeReference> handlerTypeArguments;
   std::vector<Expression> arguments;
   SourceLocation location;
 };

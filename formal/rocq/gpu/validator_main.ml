@@ -352,6 +352,72 @@ let parse_memory_witness = function
       List.map parse_func_mem_cert funcs
   | _ -> failwith "invalid metreon_memory_witness_v1 top-level form"
 
+let parse_handler_class = function
+  | Atom "class1_tail_resumptive" -> HCClass1TailResumptive
+  | Atom "class2_abortive" -> HCClass2Abortive
+  | Atom "class3_linear_one_shot" -> HCClass3LinearOneShot
+  | Atom x -> failwith ("unknown handler class: " ^ x)
+  | _ -> failwith "expected handler class atom"
+
+let parse_op_resume_cert = function
+  | List [Atom "op"; op_id; min_r; max_r; all_tail; in_loop; esc_cont] ->
+      { orc_op = as_int op_id;
+        orc_min_resumes = as_int min_r;
+        orc_max_resumes = as_int max_r;
+        orc_all_tail = as_bool all_tail;
+        orc_in_loop = as_bool in_loop;
+        orc_escaping_cont = as_bool esc_cont }
+  | _ -> failwith "invalid op_resume_cert"
+
+let parse_handler_cert = function
+  | List [Atom "handler"; hid; eff; cls; List exp_ops; List op_certs;
+          List req_caps; setup_res; ret_res] ->
+      { hc_id = as_int hid;
+        hc_effect = as_int eff;
+        hc_class = parse_handler_class cls;
+        hc_expected_ops = List.map as_int exp_ops;
+        hc_op_certs = List.map parse_op_resume_cert op_certs;
+        hc_required_caps = List.map as_int req_caps;
+        hc_setup_has_resume = as_bool setup_res;
+        hc_return_has_resume = as_bool ret_res }
+  | _ -> failwith "invalid handler_cert"
+
+let rec parse_effect_stmt = function
+  | List [Atom "nop"] -> ESNop
+  | List [Atom "seq"; s1; s2] ->
+      ESSeq (parse_effect_stmt s1, parse_effect_stmt s2)
+  | List [Atom "if"; s1; s2] ->
+      ESIf (parse_effect_stmt s1, parse_effect_stmt s2)
+  | List [Atom "loop"; body] ->
+      ESLoop (parse_effect_stmt body)
+  | List [Atom "perform"; eff; op] ->
+      ESPerform (as_int eff, as_int op)
+  | List [Atom "call"; List ceffs] ->
+      ESCall (List.map as_int ceffs)
+  | List [Atom "handle"; List heffs; List caps; body] ->
+      ESHandle (List.map as_int heffs, List.map as_int caps, parse_effect_stmt body)
+  | _ -> failwith "invalid effect_stmt"
+
+let parse_callable_effect_cert = function
+  | List [Atom "callable"; List grants; List decl_effs; body; esc_cap;
+          res_reg; res_perf; res_res] ->
+      { cec_grants = List.map as_int grants;
+        cec_declared_effects = List.map as_int decl_effs;
+        cec_body = parse_effect_stmt body;
+        cec_escaping_capability = as_bool esc_cap;
+        cec_residual_regions = as_int res_reg;
+        cec_residual_performs = as_int res_perf;
+        cec_residual_resumes = as_int res_res }
+  | _ -> failwith "invalid callable_effect_cert"
+
+let parse_effect_witness = function
+  | List [Atom "metreon_effect_witness_v1";
+          List [Atom "handlers"; List hs];
+          List [Atom "callables"; List cs]] ->
+      { esw_handlers = List.map parse_handler_cert hs;
+        esw_callables = List.map parse_callable_effect_cert cs }
+  | _ -> failwith "invalid metreon_effect_witness_v1 top-level form"
+
 let read_stdin () =
   let buf = Buffer.create 4096 in
   (try
@@ -391,6 +457,16 @@ let () =
       let ok_all = check_memory_safety_witness mw in
       Printf.printf "slabs=%b slices=%b cfg=%b status=%s\n"
         ok_slabs ok_slices ok_cfg
+        (if ok_all then "rocq-certified" else "rejected");
+      exit (if ok_all then 0 else 1)
+  | List (Atom "metreon_effect_witness_v1" :: _) ->
+      let ew = parse_effect_witness sexp in
+      let ok_h = check_effect_handlers ew in
+      let ok_r = check_effect_rows ew in
+      let ok_e = check_effect_elimination ew in
+      let ok_all = check_effect_soundness_witness ew in
+      Printf.printf "handlers=%b rows=%b elim=%b status=%s\n"
+        ok_h ok_r ok_e
         (if ok_all then "rocq-certified" else "rejected");
       exit (if ok_all then 0 else 1)
   | _ ->

@@ -2,6 +2,7 @@
 
 #include "metreon/Basic/Diagnostic.h"
 #include "metreon/Sema/CallableValidator.h"
+#include "metreon/Sema/StdlibEffects.h"
 
 #include <algorithm>
 #include <string>
@@ -265,13 +266,20 @@ EffectAnalysis validateEffectsAndHandlers(const ast::Module &module) {
   EffectAnalysis analysis;
   std::unordered_map<std::string, const ast::EffectDeclaration *> effectsByName;
 
-  // 1. Validate all `effect` declarations.
+  // Pre-seed built-in EFF-2 stdlib effects (user declarations may shadow).
+  for (const ast::EffectDeclaration &eff : getStdlibEffectRegistry().effects) {
+    effectsByName.emplace(eff.name.str(), &eff);
+  }
+
+  // 1. Validate all user-declared `effect` declarations.
+  std::unordered_set<std::string> userEffectNames;
   for (const ast::EffectDeclaration &eff : module.effects) {
     const std::string effName = eff.name.str();
-    if (!effectsByName.emplace(effName, &eff).second) {
+    if (!userEffectNames.insert(effName).second) {
       fail("duplicate_effect", "duplicate effect declaration `" + effName + "`",
            eff.location);
     }
+    effectsByName[effName] = &eff;
 
     std::unordered_set<std::string> effGenerics;
     for (const ast::ContextParameter &gp : eff.genericParameters) {

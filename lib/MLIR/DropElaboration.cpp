@@ -214,6 +214,21 @@ void computeOwnDataflow(func::FuncOp fn,
     blockOut[&b] = StateVec(allocs.size(), OwnState::Unborn);
   }
 
+  // Collect any existing drop-guard edges so re-running `elaborateMetreonDrops`
+  // (e.g. after `StaticArenaPlanner` creates a new slab) is 100% idempotent.
+  std::map<std::pair<Block *, Block *>, std::pair<std::size_t, OwnState>> guardRefinements;
+  for (Block &b : fn.getBody()) {
+    if (b.empty()) continue;
+    if (auto cbr = dyn_cast<cf::CondBranchOp>(b.getTerminator())) {
+      if (auto guardId = cbr->getAttrOfType<IntegerAttr>("metreon.drop_guard_alloc_id")) {
+        if (auto it = allocIndex.find(guardId.getInt()); it != allocIndex.end()) {
+          guardRefinements[{&b, cbr.getTrueDest()}] = {it->second, OwnState::Live};
+          guardRefinements[{&b, cbr.getFalseDest()}] = {it->second, OwnState::Freed};
+        }
+      }
+    }
+  }
+
   bool changed = true;
   while (changed) {
     changed = false;
@@ -225,7 +240,11 @@ void computeOwnDataflow(func::FuncOp fn,
         const SmallVector<int64_t> dstScopes = getBlockScopes(&b);
         for (Block *pred : b.getPredecessors()) {
           const SmallVector<int64_t> srcScopes = getBlockScopes(pred);
-          const StateVec &pOut = blockOut[pred];
+          StateVec pOut = blockOut[pred];
+          if (auto gIt = guardRefinements.find({pred, &b});
+              gIt != guardRefinements.end()) {
+            pOut[gIt->second.first] = gIt->second.second;
+          }
           for (std::size_t i = 0; i < allocs.size(); ++i) {
             OwnState edgeSt = pOut[i];
             const int64_t sc = allocs[i].scopeId;
@@ -837,6 +856,18 @@ LogicalResult elaborateFunctionDrops(func::FuncOp fn,
             op->getLoc(), builder.getI1Type(), builder.getBoolAttr(false));
         builder.create<memref::StoreOp>(op->getLoc(), cFalse, fIt->second,
                                         ValueRange{});
+      }
+      if (auto droppedAttr = op->getAttrOfType<IntegerAttr>("metreon.dropped_alloc_id")) {
+        auto it = allocIndex.find(droppedAttr.getInt());
+        if (it != allocIndex.end()) {
+          if (auto fIt = dropFlags.find(it->second); fIt != dropFlags.end()) {
+            builder.setInsertionPointAfter(op);
+            Value cFalse = builder.create<arith::ConstantOp>(
+                op->getLoc(), builder.getI1Type(), builder.getBoolAttr(false));
+            builder.create<memref::StoreOp>(op->getLoc(), cFalse, fIt->second,
+                                            ValueRange{});
+          }
+        }
       }
     });
   }

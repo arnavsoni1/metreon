@@ -1,6 +1,7 @@
 #include "metreon/Sema/CallableValidator.h"
 
 #include "metreon/Basic/Diagnostic.h"
+#include "metreon/Sema/StdlibEffects.h"
 
 #include <algorithm>
 #include <charconv>
@@ -73,6 +74,8 @@ struct ActiveHandlerFrame {
   const ast::EffectDeclaration *effect = nullptr;
   ast::TypeReference handledEffectRef;
   std::unordered_map<std::string, std::string> lifetimeBindings;
+  bool isBuiltinStdlib = false;
+  std::string builtinHandlerName;
 };
 
 struct Local {
@@ -563,11 +566,18 @@ CallableAnalysis Validator::run() {
   for (const auto &context : module_.contexts) {
     contexts_.emplace(context.identifier, &context);
   }
+  // Pre-seed built-in EFF-2 stdlib effects & handlers (user declarations may override).
+  for (const auto &eff : getStdlibEffectRegistry().effects) {
+    effects_[eff.name.str()] = &eff;
+  }
+  for (const auto &h : getStdlibEffectRegistry().handlers) {
+    handlers_[h.name.str()] = &h;
+  }
   for (const auto &eff : module_.effects) {
-    effects_.emplace(eff.name.str(), &eff);
+    effects_[eff.name.str()] = &eff;
   }
   for (const auto &h : module_.handlers) {
-    handlers_.emplace(h.name.str(), &h);
+    handlers_[h.name.str()] = &h;
   }
   for (const auto &resource : module_.resources) {
     for (const auto &state : resource.states) {
@@ -1459,11 +1469,16 @@ ast::ValueType Validator::hostBuiltin(const ast::Expression &expr) {
              "host GPU pipeline launch requires a single fused workgroup kernel schedule",
              expr.location);
       const std::uint64_t minThreads = (maxWarp + 1) * 32;
-      if (expr.arguments.size() >= 3 &&
-          expr.arguments[2].kind == ast::ExpressionKind::Literal &&
-          expr.arguments[2].literal.kind == ast::LiteralKind::Integer) {
+      const std::size_t threadsArgIdx =
+          (expr.arguments.size() >= 2 &&
+           expr.arguments[1].kind == ast::ExpressionKind::ContextReference)
+              ? 3
+              : 2;
+      if (expr.arguments.size() > threadsArgIdx &&
+          expr.arguments[threadsArgIdx].kind == ast::ExpressionKind::Literal &&
+          expr.arguments[threadsArgIdx].literal.kind == ast::LiteralKind::Integer) {
         std::uint64_t tVal = 0;
-        const auto &lit = expr.arguments[2].literal.value;
+        const auto &lit = expr.arguments[threadsArgIdx].literal.value;
         const auto [pEnd, ec] =
             std::from_chars(lit.data(), lit.data() + lit.size(), tVal);
         if (ec == std::errc{} && pEnd == lit.data() + lit.size()) {
@@ -1471,7 +1486,7 @@ ast::ValueType Validator::hostBuiltin(const ast::Expression &expr) {
             fail("invalid_pipeline_launch_bounds",
                  "GPU pipeline launch threads-per-block must be a warp multiple in [" +
                      std::to_string(minThreads) + ", 1024]",
-                 expr.arguments[2].location);
+                 expr.arguments[threadsArgIdx].location);
         }
       }
       for (const auto &edge : pipeIt->edges) {
@@ -2008,6 +2023,270 @@ ast::ValueType Validator::performExpr(const ast::Expression &expr) {
     }
   }
 
+  // Built-in EFF-2 `GpuExec` operations under `StructuredStream`: enforce full
+  // MEM-0 async-loan checking (`@mem outlives @exec`), kernel signature matching,
+  // and capability grants (`gpu_copy`, `gpu_launch<K>`, `gpu_await`).
+  if (activeFrame && activeFrame->isBuiltinStdlib &&
+      activeFrame->builtinHandlerName == "StructuredStream" &&
+      effDecl->name.str() == "GpuExec") {
+    const std::string loanLife = activeFrame->lifetimeBindings.at("exec");
+    if (opName == "sync") {
+      if (!expr.arguments.empty()) {
+        fail("call_arity", "`GpuExec::sync()` takes no arguments", expr.location);
+      }
+      const auto awaitGrant = simpleType("gpu_await", expr.location).reference;
+      releaseAsyncLoans(loanLife);
+      requireCapabilities({awaitGrant}, context_, expr.location);
+      requireEffects({awaitGrant}, expr.location);
+      auto &info = analysis_.expressions[&expr];
+      info.context = context_;
+      info.calleeKind = "loan_release";
+      info.calleeName = "gpu::wait";
+      info.effects = {awaitGrant};
+      info.loanLifetime = loanLife;
+      return simpleType("void", expr.location);
+    }
+    if (opName == "upload" || opName == "download") {
+      if (expr.arguments.size() != 2) {
+        fail("call_arity", "`GpuExec::" + opName + "` requires `(dst, src)`", expr.location);
+      }
+      const auto copyGrant = simpleType("gpu_copy", expr.location).reference;
+      const auto f32 = simpleType("f32", expr.location);
+      auto gpuSpan = simpleType("span", expr.location);
+      gpuSpan.reference.name.components = {"gpu", "span"};
+      gpuSpan.reference.arguments = {f32.reference};
+      auto hostSpan = simpleType("span", expr.location);
+      hostSpan.reference.name.components = {"host", "span"};
+      hostSpan.reference.arguments = {f32.reference};
+
+      const bool prevCollecting = collectingCallBorrows_;
+      auto prevBorrows = std::move(activeCallBorrows_);
+      collectingCallBorrows_ = true;
+      activeCallBorrows_.clear();
+      std::vector<CallBorrowRecord> recorded;
+      try {
+        const auto a0 = expression(expr.arguments[0]);
+        const auto a1 = expression(expr.arguments[1]);
+        auto checkSpanArg = [&](const ast::Expression &argE, const ast::ValueType &act,
+                                const ast::ValueType &expSpan, bool mustBeMut) {
+          if (!isBorrowQualifier(act.ownership) || !act.lifetime ||
+              act.reference.str() != expSpan.reference.str()) {
+            fail("type_mismatch",
+                 "`GpuExec::" + opName + "` requires lifetime-bound `" +
+                     expSpan.reference.str() + "` view",
+                 argE.location);
+          }
+          if (mustBeMut && act.ownership != ast::OwnershipQualifier::MutView) {
+            fail("write_to_immutable_view",
+                 "`GpuExec::" + opName + "` destination must be `mut_view(...)`",
+                 argE.location);
+          }
+          if (argE.kind == ast::ExpressionKind::Reference) {
+            activeCallBorrows_.push_back(CallBorrowRecord{
+                rootBorrowedLocal(argE.name.str()),
+                act.ownership == ast::OwnershipQualifier::MutView,
+                *act.lifetime, argE.location});
+          }
+          analysis_.expressions.at(&argE).type = act;
+        };
+        if (opName == "upload") {
+          checkSpanArg(expr.arguments[0], a0, gpuSpan, true);
+          checkSpanArg(expr.arguments[1], a1, hostSpan, false);
+        } else {
+          checkSpanArg(expr.arguments[0], a0, gpuSpan, false);
+          checkSpanArg(expr.arguments[1], a1, hostSpan, true);
+        }
+        recorded = std::move(activeCallBorrows_);
+      } catch (...) {
+        collectingCallBorrows_ = prevCollecting;
+        activeCallBorrows_ = std::move(prevBorrows);
+        throw;
+      }
+      collectingCallBorrows_ = prevCollecting;
+      activeCallBorrows_ = std::move(prevBorrows);
+      acquireAsyncLoans(loanLife, recorded);
+      requireCapabilities({copyGrant}, context_, expr.location);
+      requireEffects({copyGrant}, expr.location);
+      auto &info = analysis_.expressions[&expr];
+      info.context = context_;
+      info.calleeKind = "loan_acquire";
+      info.calleeName = opName == "upload" ? "gpu::upload" : "gpu::download";
+      info.effects = {copyGrant};
+      info.loanLifetime = loanLife;
+      for (const auto &r : recorded) info.loanedBuffers.push_back(r.rootLocal);
+      return simpleType("void", expr.location);
+    }
+    if (opName == "launch") {
+      if (expr.typeArguments.size() != 1) {
+        fail("type_arity", "`GpuExec::launch<KernelName>(...)` requires one kernel name", expr.location);
+      }
+      const std::string kernelName = expr.typeArguments.front().str();
+      const auto kIt = callables_.find(kernelName);
+      const ast::ContextDeclaration *targetContext = nullptr;
+      std::vector<ast::ValueType> inputs = {simpleType("index", expr.location),
+                                            simpleType("index", expr.location)};
+      if (kIt != callables_.end() && kIt->second.isKernel) {
+        const auto &target = *kIt->second.declaration;
+        targetContext = analysis_.contexts.at(&target);
+        if (!targetContext) {
+          fail("kernel_execution_context", "launched kernel requires a GPU execution context", expr.location);
+        }
+        for (const auto &p : target.parameters) {
+          if (!p.isCompileTimeEvidence()) inputs.push_back(p.type);
+        }
+      } else {
+        const auto pipeIt = std::find_if(
+            module_.pipelines.begin(), module_.pipelines.end(),
+            [&](const ast::PipelineDeclaration &p) { return p.name.str() == kernelName; });
+        if (pipeIt == module_.pipelines.end()) {
+          fail("unknown_launch_target", "unknown kernel or pipeline `" + kernelName + "` in `GpuExec::launch`", expr.location);
+        }
+        if (pipeIt->stages.empty()) {
+          fail("pipeline_execution_context", "launched GPU pipeline requires at least one stage", expr.location);
+        }
+        for (const auto &stage : pipeIt->stages) {
+          const auto *stCtx = analysis_.contexts.at(&stage);
+          if (!stCtx || stCtx->name.components.size() < 2 ||
+              stCtx->name.components.front() != "Gpu" ||
+              stCtx->name.components.back() == "Loop") {
+            fail("pipeline_execution_context",
+                 "launched GPU pipeline stages must declare a Gpu execution context",
+                 stage.location);
+          }
+          if (!targetContext) {
+            targetContext = stCtx;
+          } else if (targetContext != stCtx) {
+            fail("pipeline_execution_context",
+                 "launched GPU pipeline stages must share the same nominal execution context",
+                 stage.location);
+          }
+        }
+        std::size_t fusedWorkers = 0;
+        std::uint64_t maxWarp = 0;
+        for (const auto &sched : pipeIt->schedules) {
+          fusedWorkers += sched.kernels.size();
+          for (const auto &pl : sched.placements) {
+            if (pl.unit == "warp") {
+              std::uint64_t wFirst = 0, wLast = 0;
+              (void)std::from_chars(pl.first.value.data(),
+                                    pl.first.value.data() + pl.first.value.size(),
+                                    wFirst);
+              wLast = wFirst;
+              if (pl.last) {
+                (void)std::from_chars(pl.last->value.data(),
+                                      pl.last->value.data() + pl.last->value.size(),
+                                      wLast);
+              }
+              maxWarp = std::max(maxWarp, std::max(wFirst, wLast));
+            }
+          }
+        }
+        if (fusedWorkers != 1) {
+          fail("unsupported_pipeline_launch",
+               "host GPU pipeline launch requires a single fused workgroup kernel schedule",
+               expr.location);
+        }
+        const std::uint64_t minThreads = (maxWarp + 1) * 32;
+        if (expr.arguments.size() >= 2 &&
+            expr.arguments[1].kind == ast::ExpressionKind::Literal &&
+            expr.arguments[1].literal.kind == ast::LiteralKind::Integer) {
+          std::uint64_t tVal = 0;
+          const auto &lit = expr.arguments[1].literal.value;
+          const auto [pEnd, ec] =
+              std::from_chars(lit.data(), lit.data() + lit.size(), tVal);
+          if (ec == std::errc{} && pEnd == lit.data() + lit.size()) {
+            if (tVal < minThreads || tVal > 1024 || (tVal % 32) != 0) {
+              fail("invalid_pipeline_launch_bounds",
+                   "GPU pipeline launch threads-per-block must be a warp multiple in [" +
+                       std::to_string(minThreads) + ", 1024]",
+                   expr.arguments[1].location);
+            }
+          }
+        }
+        for (const auto &edge : pipeIt->edges) {
+          for (const auto &prop : edge.properties) {
+            if (prop.name == "storage" && prop.str() != "gpu::shared") {
+              fail("unsupported_pipeline_launch",
+                   "host GPU pipeline launch requires workgroup-shared (`gpu::shared`) channel edges",
+                   prop.location);
+            }
+          }
+        }
+        auto gpuSpan = simpleType("span", expr.location);
+        gpuSpan.reference.name.components = {"gpu", "span"};
+        gpuSpan.reference.arguments = {simpleType("f32", expr.location).reference};
+        for (const auto &param : pipeIt->parameters) {
+          const std::string pType = param.type.str();
+          if (param.direction == ast::PipelineDirection::Output && pType == "f32") {
+            inputs.push_back(gpuSpan);
+          } else if (pType == "gpu::span<f32>" || pType == "index" ||
+                     pType == "i32" || pType == "i64" || pType == "u64" ||
+                     pType == "f32") {
+            inputs.push_back(param.type);
+          } else {
+            fail("unsupported_pipeline_parameter",
+                 "launched GPU pipeline parameter `" + param.name +
+                     "` must be gpu::span<f32>, index, i32, i64, u64 or f32",
+                 param.location);
+          }
+        }
+      }
+      if (expr.arguments.size() != inputs.size()) {
+        fail("call_arity", "wrong argument count for `GpuExec::launch<" + kernelName + ">`", expr.location);
+      }
+      ast::TypeReference launchGrant = simpleType("gpu_launch", expr.location).reference;
+      launchGrant.arguments.push_back(simpleType(targetContext->identifier, expr.location).reference);
+
+      const bool prevCollecting = collectingCallBorrows_;
+      auto prevBorrows = std::move(activeCallBorrows_);
+      collectingCallBorrows_ = true;
+      activeCallBorrows_.clear();
+      std::vector<CallBorrowRecord> recorded;
+      try {
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+          const auto &argExpr = expr.arguments[i];
+          const auto actual = expression(argExpr);
+          const auto &expected = inputs[i];
+          if (expected.reference.name.str() == "gpu::span") {
+            if (!isBorrowQualifier(actual.ownership) || !actual.lifetime ||
+                actual.reference.str() != expected.reference.str()) {
+              fail("type_mismatch",
+                   "`GpuExec::launch` GPU span arguments must be `view(...)` or `mut_view(...)`",
+                   argExpr.location);
+            }
+            if (argExpr.kind == ast::ExpressionKind::Reference) {
+              activeCallBorrows_.push_back(CallBorrowRecord{
+                  rootBorrowedLocal(argExpr.name.str()),
+                  actual.ownership == ast::OwnershipQualifier::MutView,
+                  *actual.lifetime, argExpr.location});
+            }
+            analysis_.expressions.at(&argExpr).type = actual;
+          } else {
+            match(argExpr, actual, expected);
+          }
+        }
+        recorded = std::move(activeCallBorrows_);
+      } catch (...) {
+        collectingCallBorrows_ = prevCollecting;
+        activeCallBorrows_ = std::move(prevBorrows);
+        throw;
+      }
+      collectingCallBorrows_ = prevCollecting;
+      activeCallBorrows_ = std::move(prevBorrows);
+      acquireAsyncLoans(loanLife, recorded);
+      requireCapabilities({launchGrant}, context_, expr.location);
+      requireEffects({launchGrant}, expr.location);
+      auto &info = analysis_.expressions[&expr];
+      info.context = context_;
+      info.calleeKind = "loan_acquire";
+      info.calleeName = "gpu::launch::" + kernelName;
+      info.effects = {launchGrant};
+      info.loanLifetime = loanLife;
+      for (const auto &r : recorded) info.loanedBuffers.push_back(r.rootLocal);
+      return simpleType("void", expr.location);
+    }
+  }
+
   const ast::EffectOperationDeclaration *opDecl = nullptr;
   for (const auto &candidate : effDecl->operations) {
     if (candidate.name == opName) {
@@ -2105,7 +2384,14 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
 
   const std::size_t savedFrames = handledEffects_.size();
   std::unordered_set<std::string> seenAliases;
+  std::vector<std::string> addedAutoAwaits;
   unsigned exit = Next;
+  auto isBuiltinHandlerPtr = [](const ast::HandlerDeclaration *ptr) {
+    for (const auto &bh : getStdlibEffectRegistry().handlers) {
+      if (&bh == ptr) return true;
+    }
+    return false;
+  };
   try {
     for (const ast::HandlerBinding &binding : statement.handlerBindings) {
       if (!seenAliases.insert(binding.effectAlias).second) {
@@ -2120,11 +2406,17 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
              binding.location);
       }
       const ast::HandlerDeclaration &handler = *hIt->second;
+      const bool builtin = isBuiltinHandlerPtr(&handler);
+      const std::string hName = handler.name.str();
       if (binding.arguments.size() != handler.parameters.size()) {
         fail("call_arity",
-             "wrong argument count for handler `" + handler.name.str() + "`",
+             "wrong argument count for handler `" + hName + "`",
              binding.location);
       }
+      const std::string allocSpace =
+          (builtin && isBuiltinAllocatorHandler(hName))
+              ? resolveStdlibAllocatorSpace(binding)
+              : "";
       std::unordered_map<std::string, std::string> paramLifetimes;
       for (std::size_t i = 0; i < handler.parameters.size(); ++i) {
         const auto &param = handler.parameters[i];
@@ -2137,10 +2429,48 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
           if (reqName != cx->identifier && reqName != cx->name.str() &&
               reqName != "Context") {
             fail("execution_context_mismatch",
-                 "handler `" + handler.name.str() + "` requires context `" +
+                 "handler `" + hName + "` requires context `" +
                      reqName + "`, got `" + cx->identifier + "`",
                  arg.location);
           }
+        } else if (builtin && hName == "PreallocatedRingPool") {
+          const auto actual = expression(arg);
+          const std::string expectedSpan =
+              allocSpace == "host" ? "host::span<f32>" : "gpu::span<f32>";
+          if (actual.ownership != ast::OwnershipQualifier::MutView ||
+              !actual.lifetime || actual.reference.str() != expectedSpan) {
+            fail("type_mismatch",
+                 "`PreallocatedRingPool` backing argument must be `mut_view(@outer) " +
+                     expectedSpan + "`",
+                 arg.location);
+          }
+          const std::string &memLife = paramLifetimes.at("mem");
+          if (!outlives(*actual.lifetime, memLife)) {
+            fail("lifetime_mismatch",
+                 "`PreallocatedRingPool` backing buffer lifetime `@" +
+                     *actual.lifetime + "` must outlive pool lifetime `@" +
+                     memLife + "`",
+                 arg.location);
+          }
+          analysis_.expressions.at(&arg).type = actual;
+        } else if (builtin && isBuiltinComputeOrChannelHandler(hName) &&
+                   (param.type.reference.str() == "host::span<f32>" ||
+                    param.type.reference.str() == "gpu::span<f32>")) {
+          const auto actual = expression(arg);
+          if (actual.reference.str() != param.type.reference.str()) {
+            fail("type_mismatch",
+                 "expected `" + param.type.reference.str() + "`, found `" +
+                     actual.str() + "`",
+                 arg.location);
+          }
+          if ((param.name == "dst" || param.name == "buf") &&
+              actual.ownership == ast::OwnershipQualifier::View) {
+            fail("write_to_immutable_view",
+                 "handler `" + hName + "` output parameter `" + param.name +
+                     "` requires `mut_view(...)`",
+                 arg.location);
+          }
+          analysis_.expressions.at(&arg).type = actual;
         } else {
           match(arg, expression(arg), param.type);
         }
@@ -2150,20 +2480,41 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
         const std::string &s = paramLifetimes.at(clause.shorter);
         if (!outlives(l, s)) {
           fail("lifetime_mismatch",
-               "handler `" + handler.name.str() + "` requires `@" + l +
+               "handler `" + hName + "` requires `@" + l +
                    " outlives @" + s + "`",
                binding.location);
         }
       }
-      for (const auto &clause : handler.allowsClauses) {
-        requireCapabilities(clause.capabilities, context_, binding.location);
-        requireEffects(clause.capabilities, binding.location);
+      if (builtin && isBuiltinAllocatorHandler(hName)) {
+        std::vector<ast::TypeReference> caps;
+        if (hName == "ScopedDropArena" || hName == "StaticSlabArena") {
+          if (allocSpace == "host") {
+            caps.push_back(simpleType("host_memory", binding.location).reference);
+          } else {
+            caps.push_back(simpleType("gpu_alloc", binding.location).reference);
+            caps.push_back(simpleType("gpu_free", binding.location).reference);
+          }
+        } else if (hName == "PreallocatedRingPool") {
+          caps.push_back(simpleType(allocSpace == "host" ? "host_memory" : "gpu_alloc",
+                                    binding.location)
+                             .reference);
+        }
+        // `PeakMemoryDryRun` intentionally requires zero GPU alloc/free grants!
+        if (!caps.empty()) {
+          requireCapabilities(caps, context_, binding.location);
+          requireEffects(caps, binding.location);
+        }
+      } else {
+        for (const auto &clause : handler.allowsClauses) {
+          requireCapabilities(clause.capabilities, context_, binding.location);
+          requireEffects(clause.capabilities, binding.location);
+        }
       }
 
       const auto effIt = effects_.find(handler.handledEffect.name.str());
       if (effIt == effects_.end()) {
         fail("unknown_effect",
-             "handler `" + handler.name.str() + "` handles unknown effect `" +
+             "handler `" + hName + "` handles unknown effect `" +
                  handler.handledEffect.name.str() + "`",
              binding.location);
       }
@@ -2172,12 +2523,32 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
       frame.alias = binding.effectAlias;
       frame.effect = effDecl;
       frame.handledEffectRef = handler.handledEffect;
+      frame.isBuiltinStdlib = builtin;
+      frame.builtinHandlerName = hName;
+      if (builtin && isBuiltinAllocatorHandler(hName)) {
+        ast::TypeReference spRef;
+        spRef.location = binding.location;
+        if (allocSpace == "host") {
+          spRef.name = {{"host"}, binding.location};
+        } else {
+          spRef.name = {{"gpu", "global"}, binding.location};
+        }
+        frame.handledEffectRef.arguments = {std::move(spRef)};
+      }
       for (std::size_t i = 0; i < effDecl->lifetimeParameters.size() &&
                               i < handler.handledLifetimes.size(); ++i) {
         const std::string &handlerLifeParam = handler.handledLifetimes[i];
         if (auto pIt = paramLifetimes.find(handlerLifeParam);
             pIt != paramLifetimes.end()) {
           frame.lifetimeBindings[effDecl->lifetimeParameters[i].name] = pIt->second;
+        }
+      }
+      if (builtin && hName == "StructuredStream") {
+        if (auto lIt = frame.lifetimeBindings.find("exec");
+            lIt != frame.lifetimeBindings.end()) {
+          if (autoAwaitLifetimes_.insert(lIt->second).second) {
+            addedAutoAwaits.push_back(lIt->second);
+          }
         }
       }
       handledEffects_.push_back(std::move(frame));
@@ -2187,6 +2558,7 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
         hasLifetime ? std::optional<std::string>(life) : std::nullopt;
     exit = block(statement.statements.at(0), true, optLife);
   } catch (...) {
+    for (const auto &al : addedAutoAwaits) autoAwaitLifetimes_.erase(al);
     handledEffects_.resize(savedFrames);
     if (hasLifetime) {
       lifetimeStack_.pop_back();
@@ -2195,6 +2567,7 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
     throw;
   }
 
+  for (const auto &al : addedAutoAwaits) autoAwaitLifetimes_.erase(al);
   handledEffects_.resize(savedFrames);
   if (hasLifetime) {
     lifetimeStack_.pop_back();

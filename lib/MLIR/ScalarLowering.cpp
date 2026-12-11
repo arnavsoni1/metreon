@@ -392,6 +392,7 @@ class ScalarCFGBuilder {
     std::map<Id, Value> values, locals;
     std::map<Id, std::string> types;
     std::map<Id, int64_t> valueAllocId;
+    std::map<Id, int64_t> valueRingPoolMemberId;
     int64_t nextAllocId = 1;
     SmallVector<Attribute> ownedParamAllocs;
     unsigned parameterIndex = 0;
@@ -515,6 +516,9 @@ class ScalarCFGBuilder {
             if (!op.operands.empty()) {
               if (auto aIt = valueAllocId.find(op.operands[0]); aIt != valueAllocId.end())
                 valueAllocId[id] = aIt->second;
+              if (auto rIt = valueRingPoolMemberId.find(op.operands[0]);
+                  rIt != valueRingPoolMemberId.end())
+                valueRingPoolMemberId[id] = rIt->second;
             }
           }
           break;
@@ -635,6 +639,40 @@ class ScalarCFGBuilder {
           if (!hostExecution) fail("buffer alloc lowering requires host execution profile");
           const auto inherited = inheritedContexts.at(id);
           if (!inherited || !inherited->hasIdentifier()) fail("alloc has no nominal host context");
+          const std::string policy =
+              op.attributes.contains("alloc_policy") ? op.attributes.at("alloc_policy") : "";
+          const std::string space = op.name == "gpu::alloc" ? "gpu" : "host";
+          const int64_t scopeId = block.scopes.empty() ? 0 : static_cast<int64_t>(block.scopes.back());
+
+          if (policy == "ring_pool" && op.operands.size() == 2) {
+            // PreallocatedRingPool: emit zero-alloc `slab_slice(backing, 0, count)`
+            // whose offset is assigned by `StaticArenaPlanner` via interval coloring.
+            Value countVal = operand(0);
+            Value backingVal = operand(1);
+            Value cZero = builder.create<arith::ConstantOp>(
+                loc, builder.getIndexType(), builder.getIndexAttr(0));
+            OperationState state(loc, HostIntrinsicOp::getOperationName());
+            state.addAttribute("kind", builder.getStringAttr(
+                space == "gpu" ? "gpu::slab_slice" : "host::slab_slice"));
+            state.addAttribute("context", FlatSymbolRefAttr::get(&context, inherited->identifier()));
+            state.addOperands(ValueRange{backingVal, cZero, countVal});
+            state.addTypes(scalar(types.at(id)));
+            auto *sliceOp = builder.create(state);
+            const int64_t memberId = nextAllocId++;
+            sliceOp->setAttr("metreon.ring_pool_scope_id", builder.getI64IntegerAttr(scopeId));
+            sliceOp->setAttr("metreon.ring_pool_member_id", builder.getI64IntegerAttr(memberId));
+            sliceOp->setAttr("metreon.alloc_space", builder.getStringAttr(space));
+            if (auto lIt = op.attributes.find("lifetime"); lIt != op.attributes.end())
+              sliceOp->setAttr("metreon.lifetime", builder.getStringAttr(lIt->second));
+            valueRingPoolMemberId[id] = memberId;
+            // Inherit backing buffer's alloc_id so async launches on this slice
+            // keep the outer backing buffer safely loaned!
+            if (auto aIt = valueAllocId.find(op.operands[1]); aIt != valueAllocId.end())
+              valueAllocId[id] = aIt->second;
+            result = sliceOp->getResult(0);
+            break;
+          }
+
           OperationState state(loc, HostIntrinsicOp::getOperationName());
           state.addAttribute("kind", builder.getStringAttr(op.name));
           state.addAttribute("context", FlatSymbolRefAttr::get(&context, inherited->identifier()));
@@ -645,11 +683,11 @@ class ScalarCFGBuilder {
           const int64_t aid = nextAllocId++;
           valueAllocId[id] = aid;
           intrinsic->setAttr("metreon.alloc_id", builder.getI64IntegerAttr(aid));
-          intrinsic->setAttr("metreon.alloc_space",
-                             builder.getStringAttr(op.name == "gpu::alloc" ? "gpu" : "host"));
+          intrinsic->setAttr("metreon.alloc_space", builder.getStringAttr(space));
+          if (!policy.empty())
+            intrinsic->setAttr("metreon.alloc_policy", builder.getStringAttr(policy));
           if (auto lIt = op.attributes.find("lifetime"); lIt != op.attributes.end())
             intrinsic->setAttr("metreon.lifetime", builder.getStringAttr(lIt->second));
-          const int64_t scopeId = block.scopes.empty() ? 0 : static_cast<int64_t>(block.scopes.back());
           intrinsic->setAttr("metreon.scope_id", builder.getI64IntegerAttr(scopeId));
           result = intrinsic->getResult(0);
           break;
@@ -659,6 +697,9 @@ class ScalarCFGBuilder {
           result = operand(0);
           if (auto aIt = valueAllocId.find(op.operands[0]); aIt != valueAllocId.end())
             valueAllocId[id] = aIt->second;
+          if (auto rIt = valueRingPoolMemberId.find(op.operands[0]);
+              rIt != valueRingPoolMemberId.end())
+            valueRingPoolMemberId[id] = rIt->second;
           break;
         }
         case graphir::CallableOperationKind::LoanAcquire: {
@@ -680,16 +721,22 @@ class ScalarCFGBuilder {
           state.addAttribute("kind", builder.getStringAttr(intrinsicKind));
           state.addAttribute("context", FlatSymbolRefAttr::get(&context, inherited->identifier()));
           SmallVector<Attribute> loanedIds;
+          SmallVector<Attribute> loanedRingIds;
           for (std::size_t index = 0; index < op.operands.size(); ++index) {
             state.addOperands(operand(index));
             if (auto aIt = valueAllocId.find(op.operands[index]); aIt != valueAllocId.end())
               loanedIds.push_back(builder.getI64IntegerAttr(aIt->second));
+            if (auto rIt = valueRingPoolMemberId.find(op.operands[index]);
+                rIt != valueRingPoolMemberId.end())
+              loanedRingIds.push_back(builder.getI64IntegerAttr(rIt->second));
           }
           auto *intrinsic = builder.create(state);
           if (auto lIt = op.attributes.find("loan_lifetime"); lIt != op.attributes.end())
             intrinsic->setAttr("metreon.loan_acquire_lifetime", builder.getStringAttr(lIt->second));
           if (!loanedIds.empty())
             intrinsic->setAttr("metreon.loan_alloc_ids", builder.getArrayAttr(loanedIds));
+          if (!loanedRingIds.empty())
+            intrinsic->setAttr("metreon.ring_pool_loan_member_ids", builder.getArrayAttr(loanedRingIds));
           break;
         }
         case graphir::CallableOperationKind::LoanRelease: {

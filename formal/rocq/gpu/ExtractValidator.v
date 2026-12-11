@@ -2,6 +2,7 @@
 From Coq Require Import Bool List Extraction ExtrOcamlBasic ExtrOcamlNatInt ExtrOcamlZInt.
 From Metreon.protocol Require Import BoundedQueueValidator.
 From Metreon.memory Require Import MemorySafetyValidator.
+From Metreon.effects Require Import EffectSoundnessValidator.
 From Metreon.gpu Require Import
   ContextTypestate
   SIMTUniformity
@@ -54,4 +55,8 @@ Extraction "validator_core.ml"
   check_memory_slabs
   check_memory_slices
   check_memory_cfg
-  check_memory_safety_witness.
+  check_memory_safety_witness
+  check_effect_handlers
+  check_effect_rows
+  check_effect_elimination
+  check_effect_soundness_witness.

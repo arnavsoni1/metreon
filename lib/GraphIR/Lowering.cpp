@@ -7,6 +7,7 @@
 #include "metreon/Sema/ContextValidator.h"
 #include "metreon/Sema/CallableValidator.h"
 #include "metreon/Sema/EffectValidator.h"
+#include "metreon/Sema/StdlibEffects.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -427,6 +428,26 @@ private:
       if (info.lifetimeName) {
         operation.attributes.emplace("lifetime", *info.lifetimeName);
       }
+      if (info.calleeKind == "loan_acquire" || info.calleeKind == "loan_release") {
+        operation.attributes.emplace("resolved_callee", info.calleeName);
+        operation.attributes.emplace("resolved_callee_kind", info.calleeKind);
+        operation.attributes.emplace("effects", joinTypeReferences(info.effects));
+        if (info.loanLifetime) {
+          operation.attributes.emplace("loan_lifetime", *info.loanLifetime);
+        }
+        if (!info.loanedBuffers.empty()) {
+          std::ostringstream joined;
+          for (std::size_t idx = 0; idx < info.loanedBuffers.size(); ++idx) {
+            if (idx != 0) joined << ", ";
+            joined << info.loanedBuffers[idx];
+            graph_.addLoanEdge(LoanEdge{
+                operation.id, info.loanedBuffers[idx],
+                info.loanLifetime ? *info.loanLifetime : "",
+                info.isMutableBorrow, expression.location});
+          }
+          operation.attributes.emplace("loaned_buffers", joined.str());
+        }
+      }
       if (info.context) {
         operation.context = contexts_.at(info.context->identifier);
       }
@@ -609,16 +630,33 @@ private:
           rec.handlerName = b.handlerName.str();
           rec.location = b.location;
           const ast::HandlerDeclaration *hDecl = nullptr;
+          bool isBuiltin = false;
           for (const auto &cand : sourceModule_.handlers) {
             if (cand.name.str() == rec.handlerName) {
               hDecl = &cand;
               break;
             }
           }
+          if (!hDecl) {
+            for (const auto &cand : sema::getStdlibEffectRegistry().handlers) {
+              if (cand.name.str() == rec.handlerName) {
+                hDecl = &cand;
+                isBuiltin = true;
+                break;
+              }
+            }
+          }
           if (hDecl) {
             rec.handledEffect = hDecl->handledEffect.name.str();
-            if (auto cIt = effectAnalysis_.handlerClasses.find(hDecl);
-                cIt != effectAnalysis_.handlerClasses.end()) {
+            rec.isBuiltinStdlib = isBuiltin;
+            if (isBuiltin) {
+              rec.handlerClass = "class1_tail_resumptive";
+              if (sema::isBuiltinAllocatorHandler(rec.handlerName)) {
+                rec.stdlibSpace = sema::resolveStdlibAllocatorSpace(b);
+                rec.stdlibPolicy = sema::stdlibAllocatorPolicy(rec.handlerName);
+              }
+            } else if (auto cIt = effectAnalysis_.handlerClasses.find(hDecl);
+                       cIt != effectAnalysis_.handlerClasses.end()) {
               rec.handlerClass = sema::handlerClassName(cIt->second);
             }
             for (std::size_t i = 0; i < hDecl->parameters.size() &&
@@ -734,6 +772,18 @@ public:
   }
 
   void lower(const ast::HandlerDeclaration &decl) {
+    std::function<void(const ast::Statement &)> scanAssigns =
+        [&](const ast::Statement &s) {
+          if (s.kind == ast::StatementKind::Assignment) {
+            assigned_.insert(s.variable.name);
+          }
+          for (const auto &child : s.statements) scanAssigns(child);
+          for (const auto &child : s.alternative) scanAssigns(child);
+        };
+    for (const auto &stmt : decl.setupStatements) scanAssigns(stmt);
+    for (const auto &opClause : decl.opClauses) scanAssigns(opClause.body);
+    if (decl.returnClause) scanAssigns(decl.returnClause->body);
+
     scopes_.emplace_back();
     for (const auto &p : decl.parameters) {
       std::optional<CallableValueId> pid;
@@ -880,8 +930,15 @@ private:
     if (expr.kind == ast::ExpressionKind::Binary) {
       const std::string ty =
           expectedType.empty() ? inferExprType(expr) : expectedType;
-      const std::string sideTy =
-          (ty == "bool" && expr.op != "&&" && expr.op != "||") ? "" : ty;
+      std::string sideTy;
+      if (ty == "bool" && expr.op != "&&" && expr.op != "||") {
+        const auto &a0 = expr.arguments.at(0);
+        const auto &a1 = expr.arguments.at(1);
+        if (a0.kind != ast::ExpressionKind::Literal) sideTy = inferExprType(a0);
+        else if (a1.kind != ast::ExpressionKind::Literal) sideTy = inferExprType(a1);
+      } else {
+        sideTy = ty;
+      }
       auto lhs = lowerExpression(expr.arguments.at(0), out, sideTy);
       auto rhs = lowerExpression(expr.arguments.at(1), out, sideTy);
       auto op = makeOp(CallableOperationKind::Binary, "", expr.location);
@@ -897,7 +954,7 @@ private:
       const std::string name = expr.name.str();
       if (name == "resume") {
         auto op = makeOp(CallableOperationKind::Resume, "resume", expr.location);
-        op.attributes["type"] = "void";
+        op.attributes["type"] = expectedType.empty() ? "void" : expectedType;
         for (const auto &arg : expr.arguments) {
           if (auto id = lowerExpression(arg, out)) op.operands.push_back(*id);
         }
@@ -907,13 +964,20 @@ private:
       }
       std::vector<CallableValueId> operands;
       std::string lifeAttr;
+      const bool isIndexedAccess =
+          (name == "host::load" || name == "host::store" ||
+           name == "gpu::load" || name == "gpu::store");
+      std::size_t runtimeArgIdx = 0;
       for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
         const auto &arg = expr.arguments[i];
         if (arg.kind == ast::ExpressionKind::ContextReference) {
           if (arg.name.str() != contextParamName_) lifeAttr = arg.name.str();
           continue;
         }
-        if (auto id = lowerExpression(arg, out)) operands.push_back(*id);
+        const std::string argExpected =
+            (isIndexedAccess && runtimeArgIdx == 1) ? "index" : "";
+        if (auto id = lowerExpression(arg, out, argExpected)) operands.push_back(*id);
+        ++runtimeArgIdx;
       }
       CallableOperationKind kind = CallableOperationKind::Call;
       std::string calleeKind = "host_builtin";
@@ -998,8 +1062,22 @@ private:
       out.push_back(std::move(op));
       return;
     }
+    if (stmt.kind == ast::StatementKind::Assignment) {
+      if (auto loc = findLocal(stmt.variable.name)) {
+        if (stmt.expression) {
+          if (auto valId = lowerExpression(*stmt.expression, out, loc->type)) {
+            auto op = makeOp(CallableOperationKind::Assign, "", stmt.location);
+            op.attributes["type"] = "void";
+            op.operands = {loc->id, *valId};
+            out.push_back(std::move(op));
+          }
+        }
+      }
+      return;
+    }
     if (stmt.kind == ast::StatementKind::Variable) {
       const auto &v = stmt.variable;
+      const bool isSlot = assigned_.contains(v.name);
       std::vector<CallableValueId> operands;
       if (v.initializer && v.initializer->kind != ast::ExpressionKind::Literal) {
         if (auto id = lowerExpression(*v.initializer, out, v.type.str()))
@@ -1011,12 +1089,13 @@ private:
           {"mutability", v.isConstant ? "const" : "mutable"},
           {"storage", "automatic"},
           {"type", v.type.str()}};
+      if (isSlot) op.attributes["mutable_local"] = "true";
       op.operands = std::move(operands);
       if (v.initializer && v.initializer->kind == ast::ExpressionKind::Literal) {
         op.attributes["initializer.kind"] = literalKindName(v.initializer->literal.kind);
         op.attributes["initializer.value"] = v.initializer->literal.value;
       }
-      scopes_.back().emplace(v.name, LocalBinding{op.id, v.type.str(), false});
+      scopes_.back().emplace(v.name, LocalBinding{op.id, v.type.str(), isSlot});
       out.push_back(std::move(op));
       return;
     }
@@ -1047,6 +1126,7 @@ private:
   const ContextMap &contexts_;
   std::string contextParamName_;
   ContextMetadataRef defaultContext_;
+  std::unordered_set<std::string> assigned_;
   std::vector<std::unordered_map<std::string, LocalBinding>> scopes_;
 };
 

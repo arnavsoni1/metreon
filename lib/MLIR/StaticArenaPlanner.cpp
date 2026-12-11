@@ -185,6 +185,9 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
   std::map<GroupKey, std::vector<MemberAlloc>> groups;
   fn.walk([&](HostIntrinsicOp op) {
     if (op->hasAttr("metreon.is_static_slab")) return;
+    if (auto pol = op->getAttrOfType<StringAttr>("metreon.alloc_policy")) {
+      if (pol.getValue() == "scoped_drop" || pol.getValue() == "dry_run") return;
+    }
     auto idAttr = op->getAttrOfType<IntegerAttr>("metreon.alloc_id");
     auto spaceAttr = op->getAttrOfType<StringAttr>("metreon.alloc_space");
     auto scopeAttr = op->getAttrOfType<IntegerAttr>("metreon.scope_id");
@@ -566,6 +569,581 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
   return success();
 }
 
+// EFF-2: Assign interval-colored non-overlapping offsets inside caller-owned
+// backing spans for `PreallocatedRingPool` (`metreon.ring_pool_member_id`) with
+// zero `gpu::alloc` / `gpu::free` calls!
+LogicalResult planFunctionRingPools(func::FuncOp fn,
+                                    std::vector<SlabPlanSummary> *outSummaries) {
+  if (fn.isExternal() || fn.getBody().empty()) return success();
+
+  struct RingSlice {
+    int64_t memberId = -1;
+    int64_t scopeId = 0;
+    std::string space;
+    HostIntrinsicOp sliceOp;
+    Value backing;
+    SizeExpr size;
+    int64_t alignedUnits = 0;
+    int64_t offsetUnits = 0;
+  };
+  struct RingGroupKey {
+    int64_t scopeId;
+    Value backing;
+    Value symbolicBase;
+    bool operator<(const RingGroupKey &o) const {
+      if (scopeId != o.scopeId) return scopeId < o.scopeId;
+      if (backing.getAsOpaquePointer() != o.backing.getAsOpaquePointer())
+        return backing.getAsOpaquePointer() < o.backing.getAsOpaquePointer();
+      return symbolicBase.getAsOpaquePointer() < o.symbolicBase.getAsOpaquePointer();
+    }
+  };
+
+  std::map<RingGroupKey, std::vector<RingSlice>> groups;
+  fn.walk([&](HostIntrinsicOp op) {
+    auto memAttr = op->getAttrOfType<IntegerAttr>("metreon.ring_pool_member_id");
+    auto scAttr = op->getAttrOfType<IntegerAttr>("metreon.ring_pool_scope_id");
+    auto spAttr = op->getAttrOfType<StringAttr>("metreon.alloc_space");
+    if (!memAttr || !scAttr || !spAttr || op.getInputs().size() != 3 ||
+        op.getNumResults() != 1)
+      return;
+    SizeExpr sz = analyzeSizeExpr(op.getInputs()[2]);
+    if (!sz.valid || sz.coeff <= 0) return;
+    const std::string space = spAttr.getValue().str();
+    const int64_t aligned =
+        sz.base ? sz.coeff
+                : alignUp(sz.coeff, space == "gpu" ? kGpuAlignmentElems
+                                                   : kHostAlignmentElems);
+    RingSlice rs{memAttr.getInt(), scAttr.getInt(), space, op,
+                 op.getInputs()[0], sz, aligned, 0};
+    groups[{rs.scopeId, rs.backing, sz.base}].push_back(std::move(rs));
+  });
+
+  OpBuilder builder(fn.getContext());
+  for (auto &[key, members] : groups) {
+    const std::size_t M = members.size();
+    std::map<int64_t, std::size_t> memberIdx;
+    llvm::DenseMap<Value, std::size_t> valToMember;
+    for (std::size_t i = 0; i < M; ++i) {
+      memberIdx[members[i].memberId] = i;
+      valToMember[members[i].sliceOp.getResult(0)] = i;
+    }
+
+    using BitVec = SmallVector<bool>;
+    using LoanVec = SmallVector<std::set<std::string>>;
+    llvm::DenseMap<Block *, BitVec> liveIn, liveOut;
+    llvm::DenseMap<Block *, LoanVec> loanIn, loanOut;
+    for (Block &b : fn.getBody()) {
+      liveIn[&b] = BitVec(M, false);
+      liveOut[&b] = BitVec(M, false);
+      loanIn[&b] = LoanVec(M);
+      loanOut[&b] = LoanVec(M);
+    }
+
+    auto opUses = [&](Operation &op, BitVec &live) {
+      for (Value v : op.getOperands()) {
+        if (auto it = valToMember.find(v); it != valToMember.end())
+          live[it->second] = true;
+      }
+      for (int64_t mid : getIntArrayAttr(&op, "metreon.ring_pool_loan_member_ids")) {
+        if (auto it = memberIdx.find(mid); it != memberIdx.end())
+          live[it->second] = true;
+      }
+    };
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (Block &b : fn.getBody()) {
+        BitVec outL(M, false);
+        for (Block *succ : b.getSuccessors()) {
+          const auto &sIn = liveIn[succ];
+          for (std::size_t i = 0; i < M; ++i) outL[i] = outL[i] || sIn[i];
+        }
+        BitVec inL = outL;
+        for (auto it = b.rbegin(); it != b.rend(); ++it) {
+          Operation *op = &*it;
+          opUses(*op, inL);
+          if (auto mA = op->getAttrOfType<IntegerAttr>("metreon.ring_pool_member_id")) {
+            if (auto mIt = memberIdx.find(mA.getInt()); mIt != memberIdx.end())
+              inL[mIt->second] = false;
+          }
+        }
+        if (inL != liveIn[&b] || outL != liveOut[&b]) {
+          liveIn[&b] = std::move(inL);
+          liveOut[&b] = std::move(outL);
+          changed = true;
+        }
+      }
+    }
+
+    auto stepLoans = [&](Operation &op, LoanVec &loans) {
+      if (auto acq = op.getAttrOfType<StringAttr>("metreon.loan_acquire_lifetime")) {
+        for (int64_t mid : getIntArrayAttr(&op, "metreon.ring_pool_loan_member_ids")) {
+          if (auto it = memberIdx.find(mid); it != memberIdx.end())
+            loans[it->second].insert(acq.getValue().str());
+        }
+      }
+      if (auto rel = op.getAttrOfType<StringAttr>("metreon.loan_release_lifetime")) {
+        const std::string life = rel.getValue().str();
+        for (auto &ls : loans) {
+          if (life.empty()) ls.clear();
+          else ls.erase(life);
+        }
+      }
+    };
+
+    changed = true;
+    while (changed) {
+      changed = false;
+      for (Block &b : fn.getBody()) {
+        LoanVec inLoan(M);
+        for (Block *pred : b.getPredecessors()) {
+          const auto &pLoan = loanOut[pred];
+          for (std::size_t i = 0; i < M; ++i)
+            inLoan[i].insert(pLoan[i].begin(), pLoan[i].end());
+        }
+        LoanVec outLoan = inLoan;
+        for (Operation &op : b) stepLoans(op, outLoan);
+        if (inLoan != loanIn[&b] || outLoan != loanOut[&b]) {
+          loanIn[&b] = std::move(inLoan);
+          loanOut[&b] = std::move(outLoan);
+          changed = true;
+        }
+      }
+    }
+
+    std::vector<std::set<std::size_t>> interferes(M);
+    auto recordCliques = [&](const BitVec &live, const LoanVec &loans) {
+      SmallVector<std::size_t> active;
+      for (std::size_t i = 0; i < M; ++i) {
+        if (live[i] || !loans[i].empty()) active.push_back(i);
+      }
+      for (std::size_t a = 0; a < active.size(); ++a) {
+        for (std::size_t b = a + 1; b < active.size(); ++b) {
+          interferes[active[a]].insert(active[b]);
+          interferes[active[b]].insert(active[a]);
+        }
+      }
+    };
+
+    for (Block &b : fn.getBody()) {
+      SmallVector<Operation *> ops;
+      for (Operation &op : b) ops.push_back(&op);
+      SmallVector<BitVec> liveAfter(ops.size(), liveOut[&b]);
+      {
+        BitVec cur = liveOut[&b];
+        for (std::size_t r = ops.size(); r > 0; --r) {
+          const std::size_t idx = r - 1;
+          liveAfter[idx] = cur;
+          opUses(*ops[idx], cur);
+          if (auto mA = ops[idx]->getAttrOfType<IntegerAttr>("metreon.ring_pool_member_id")) {
+            if (auto mIt = memberIdx.find(mA.getInt()); mIt != memberIdx.end())
+              cur[mIt->second] = false;
+          }
+        }
+      }
+      LoanVec loans = loanIn[&b];
+      recordCliques(liveIn[&b], loans);
+      for (std::size_t idx = 0; idx < ops.size(); ++idx) {
+        BitVec atOp = liveAfter[idx];
+        opUses(*ops[idx], atOp);
+        recordCliques(atOp, loans);
+        stepLoans(*ops[idx], loans);
+        recordCliques(liveAfter[idx], loans);
+      }
+    }
+
+    std::vector<std::size_t> order(M);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      return members[a].alignedUnits > members[b].alignedUnits;
+    });
+
+    std::vector<bool> placed(M, false);
+    int64_t peakUnits = 0, naiveUnits = 0;
+    for (std::size_t i : order) {
+      naiveUnits += members[i].alignedUnits;
+      std::vector<std::pair<int64_t, int64_t>> blocked;
+      for (std::size_t nb : interferes[i]) {
+        if (!placed[nb]) continue;
+        blocked.push_back({members[nb].offsetUnits,
+                           members[nb].offsetUnits + members[nb].alignedUnits});
+      }
+      std::sort(blocked.begin(), blocked.end());
+      int64_t cand = 0;
+      const int64_t sz = members[i].alignedUnits;
+      for (const auto &[bs, be] : blocked) {
+        if (cand + sz <= bs) break;
+        cand = std::max(cand, be);
+      }
+      members[i].offsetUnits = cand;
+      placed[i] = true;
+      peakUnits = std::max(peakUnits, cand + sz);
+    }
+
+    for (auto &m : members) {
+      builder.setInsertionPoint(m.sliceOp);
+      Value offVal =
+          materializeUnits(builder, m.sliceOp.getLoc(), key.symbolicBase,
+                           m.offsetUnits);
+      m.sliceOp->setOperand(1, offVal);
+      m.sliceOp->setAttr("metreon.ring_pool_offset_units",
+                         builder.getI64IntegerAttr(m.offsetUnits));
+      m.sliceOp->setAttr("metreon.ring_pool_size_units",
+                         builder.getI64IntegerAttr(m.alignedUnits));
+      m.sliceOp->setAttr("metreon.ring_pool_peak_units",
+                         builder.getI64IntegerAttr(peakUnits));
+    }
+
+    if (outSummaries) {
+      outSummaries->push_back(SlabPlanSummary{
+          fn.getName().str(),
+          members.front().space + "_ring_pool",
+          key.scopeId,
+          -1,
+          key.symbolicBase != nullptr,
+          peakUnits,
+          naiveUnits,
+          M});
+    }
+  }
+  return success();
+}
+
+// EFF-2: `PeakMemoryDryRun` — computes exact interval-colored peak VRAM/RAM
+// bytes statically and erases all dry-run allocations & GPU driver calls so the
+// driver runs as a zero-GPU-alloc dry-run!
+LogicalResult planFunctionDryRuns(func::FuncOp fn,
+                                  std::vector<SlabPlanSummary> *outSummaries) {
+  if (fn.isExternal() || fn.getBody().empty()) return success();
+
+  struct DryAlloc {
+    int64_t allocId = -1;
+    int64_t scopeId = 0;
+    std::string space;
+    HostIntrinsicOp allocOp;
+    SizeExpr size;
+    int64_t alignedUnits = 0;
+  };
+  struct DryGroupKey {
+    int64_t scopeId;
+    std::string space;
+    Value symbolicBase;
+    bool operator<(const DryGroupKey &o) const {
+      if (scopeId != o.scopeId) return scopeId < o.scopeId;
+      if (space != o.space) return space < o.space;
+      return symbolicBase.getAsOpaquePointer() < o.symbolicBase.getAsOpaquePointer();
+    }
+  };
+
+  std::map<DryGroupKey, std::vector<DryAlloc>> groups;
+  std::set<int64_t> dryAllocIds;
+  llvm::DenseSet<Value> dryValues;
+
+  fn.walk([&](HostIntrinsicOp op) {
+    auto pol = op->getAttrOfType<StringAttr>("metreon.alloc_policy");
+    if (!pol || pol.getValue() != "dry_run") return;
+    auto idAttr = op->getAttrOfType<IntegerAttr>("metreon.alloc_id");
+    auto spAttr = op->getAttrOfType<StringAttr>("metreon.alloc_space");
+    auto scAttr = op->getAttrOfType<IntegerAttr>("metreon.scope_id");
+    if (!idAttr || !spAttr || op.getInputs().size() != 1 || op.getNumResults() != 1)
+      return;
+    SizeExpr sz = analyzeSizeExpr(op.getInputs()[0]);
+    if (!sz.valid || sz.coeff <= 0) return;
+    const std::string space = spAttr.getValue().str();
+    const int64_t aligned =
+        sz.base ? sz.coeff
+                : alignUp(sz.coeff, space == "gpu" ? kGpuAlignmentElems
+                                                   : kHostAlignmentElems);
+    DryAlloc da{idAttr.getInt(), scAttr ? scAttr.getInt() : 0, space, op, sz, aligned};
+    dryAllocIds.insert(da.allocId);
+    dryValues.insert(op.getResult(0));
+    groups[{da.scopeId, space, sz.base}].push_back(std::move(da));
+  });
+
+  if (dryAllocIds.empty()) return success();
+
+  DominanceInfo domInfo(fn);
+  OpBuilder builder(fn.getContext());
+  int64_t totalGpuPeakBytes = 0, totalGpuNaiveBytes = 0;
+  int64_t totalHostPeakBytes = 0, totalHostNaiveBytes = 0;
+  bool anyGpuDryRun = false, anyHostDryRun = false;
+
+  for (auto &[key, members] : groups) {
+    const std::size_t M = members.size();
+    std::map<int64_t, std::size_t> memberIdx;
+    llvm::DenseMap<Value, std::size_t> valToMember;
+    SmallVector<Operation *> firstUsePoints(M, nullptr);
+    for (std::size_t i = 0; i < M; ++i) {
+      memberIdx[members[i].allocId] = i;
+      valToMember[members[i].allocOp.getResult(0)] = i;
+      Block *ncaBlock = nullptr;
+      for (Operation *user : members[i].allocOp.getResult(0).getUsers()) {
+        if (user->hasAttr("metreon.dropped_alloc_id")) continue;
+        Block *uBlock = user->getBlock();
+        ncaBlock = ncaBlock ? domInfo.findNearestCommonDominator(ncaBlock, uBlock) : uBlock;
+      }
+      if (!ncaBlock || isInsideLoopWithinScope(ncaBlock, key.scopeId)) {
+        firstUsePoints[i] = members[i].allocOp.getOperation();
+      } else {
+        Operation *earliest = ncaBlock->getTerminator();
+        for (Operation *user : members[i].allocOp.getResult(0).getUsers()) {
+          if (user->hasAttr("metreon.dropped_alloc_id")) continue;
+          if (user->getBlock() == ncaBlock && user->isBeforeInBlock(earliest)) {
+            earliest = user;
+          }
+        }
+        firstUsePoints[i] = earliest;
+      }
+    }
+
+    // Compute loan-extended interference graph to get exact interval-colored peak.
+    using BitVec = SmallVector<bool>;
+    using LoanVec = SmallVector<std::set<std::string>>;
+    llvm::DenseMap<Block *, BitVec> liveIn, liveOut;
+    llvm::DenseMap<Block *, LoanVec> loanIn, loanOut;
+    for (Block &b : fn.getBody()) {
+      liveIn[&b] = BitVec(M, false);
+      liveOut[&b] = BitVec(M, false);
+      loanIn[&b] = LoanVec(M);
+      loanOut[&b] = LoanVec(M);
+    }
+
+    auto opUses = [&](Operation &op, BitVec &live) {
+      if (op.hasAttr("metreon.dropped_alloc_id")) return;
+      for (Value v : op.getOperands()) {
+        if (auto it = valToMember.find(v); it != valToMember.end())
+          live[it->second] = true;
+      }
+      for (int64_t lid : getIntArrayAttr(&op, "metreon.loan_alloc_ids")) {
+        if (auto it = memberIdx.find(lid); it != memberIdx.end())
+          live[it->second] = true;
+      }
+    };
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (Block &b : fn.getBody()) {
+        BitVec outL(M, false);
+        for (Block *succ : b.getSuccessors()) {
+          const auto &sIn = liveIn[succ];
+          for (std::size_t i = 0; i < M; ++i) outL[i] = outL[i] || sIn[i];
+        }
+        BitVec inL = outL;
+        for (auto it = b.rbegin(); it != b.rend(); ++it) {
+          Operation *op = &*it;
+          opUses(*op, inL);
+          for (std::size_t i = 0; i < M; ++i) {
+            if (firstUsePoints[i] == op) inL[i] = false;
+          }
+        }
+        if (inL != liveIn[&b] || outL != liveOut[&b]) {
+          liveIn[&b] = std::move(inL);
+          liveOut[&b] = std::move(outL);
+          changed = true;
+        }
+      }
+    }
+
+    auto stepLoans = [&](Operation &op, LoanVec &loans) {
+      if (auto acq = op.getAttrOfType<StringAttr>("metreon.loan_acquire_lifetime")) {
+        for (int64_t lid : getIntArrayAttr(&op, "metreon.loan_alloc_ids")) {
+          if (auto it = memberIdx.find(lid); it != memberIdx.end())
+            loans[it->second].insert(acq.getValue().str());
+        }
+      }
+      if (auto rel = op.getAttrOfType<StringAttr>("metreon.loan_release_lifetime")) {
+        const std::string life = rel.getValue().str();
+        for (auto &ls : loans) {
+          if (life.empty()) ls.clear();
+          else ls.erase(life);
+        }
+      }
+    };
+
+    changed = true;
+    while (changed) {
+      changed = false;
+      for (Block &b : fn.getBody()) {
+        LoanVec inLoan(M);
+        for (Block *pred : b.getPredecessors()) {
+          const auto &pLoan = loanOut[pred];
+          for (std::size_t i = 0; i < M; ++i)
+            inLoan[i].insert(pLoan[i].begin(), pLoan[i].end());
+        }
+        LoanVec outLoan = inLoan;
+        for (Operation &op : b) stepLoans(op, outLoan);
+        if (inLoan != loanIn[&b] || outLoan != loanOut[&b]) {
+          loanIn[&b] = std::move(inLoan);
+          loanOut[&b] = std::move(outLoan);
+          changed = true;
+        }
+      }
+    }
+
+    std::vector<std::set<std::size_t>> interferes(M);
+    auto recordCliques = [&](const BitVec &live, const LoanVec &loans) {
+      SmallVector<std::size_t> active;
+      for (std::size_t i = 0; i < M; ++i) {
+        if (live[i] || !loans[i].empty()) active.push_back(i);
+      }
+      for (std::size_t a = 0; a < active.size(); ++a) {
+        for (std::size_t b = a + 1; b < active.size(); ++b) {
+          interferes[active[a]].insert(active[b]);
+          interferes[active[b]].insert(active[a]);
+        }
+      }
+    };
+
+    for (Block &b : fn.getBody()) {
+      SmallVector<Operation *> ops;
+      for (Operation &op : b) ops.push_back(&op);
+      SmallVector<BitVec> liveAfter(ops.size(), liveOut[&b]);
+      {
+        BitVec cur = liveOut[&b];
+        for (std::size_t r = ops.size(); r > 0; --r) {
+          const std::size_t idx = r - 1;
+          liveAfter[idx] = cur;
+          opUses(*ops[idx], cur);
+          for (std::size_t i = 0; i < M; ++i) {
+            if (firstUsePoints[i] == ops[idx]) cur[i] = false;
+          }
+        }
+      }
+      LoanVec loans = loanIn[&b];
+      recordCliques(liveIn[&b], loans);
+      for (std::size_t idx = 0; idx < ops.size(); ++idx) {
+        BitVec atOp = liveAfter[idx];
+        opUses(*ops[idx], atOp);
+        recordCliques(atOp, loans);
+        stepLoans(*ops[idx], loans);
+        recordCliques(liveAfter[idx], loans);
+      }
+    }
+
+    std::vector<std::size_t> order(M);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      return members[a].alignedUnits > members[b].alignedUnits;
+    });
+
+    std::vector<int64_t> offsets(M, 0);
+    std::vector<bool> placed(M, false);
+    int64_t peakUnits = 0, naiveUnits = 0;
+    for (std::size_t i : order) {
+      naiveUnits += members[i].alignedUnits;
+      std::vector<std::pair<int64_t, int64_t>> blocked;
+      for (std::size_t nb : interferes[i]) {
+        if (!placed[nb]) continue;
+        blocked.push_back({offsets[nb], offsets[nb] + members[nb].alignedUnits});
+      }
+      std::sort(blocked.begin(), blocked.end());
+      int64_t cand = 0;
+      const int64_t sz = members[i].alignedUnits;
+      for (const auto &[bs, be] : blocked) {
+        if (cand + sz <= bs) break;
+        cand = std::max(cand, be);
+      }
+      offsets[i] = cand;
+      placed[i] = true;
+      peakUnits = std::max(peakUnits, cand + sz);
+    }
+
+    const int64_t peakMetric = key.symbolicBase ? peakUnits : peakUnits * 4;
+    const int64_t naiveMetric = key.symbolicBase ? naiveUnits : naiveUnits * 4;
+    if (key.space == "gpu") {
+      anyGpuDryRun = true;
+      totalGpuPeakBytes += peakMetric;
+      totalGpuNaiveBytes += naiveMetric;
+    } else {
+      anyHostDryRun = true;
+      totalHostPeakBytes += peakMetric;
+      totalHostNaiveBytes += naiveMetric;
+    }
+
+    if (outSummaries) {
+      outSummaries->push_back(SlabPlanSummary{
+          fn.getName().str(),
+          key.space + "_dry_run",
+          key.scopeId,
+          -1,
+          key.symbolicBase != nullptr,
+          peakUnits,
+          naiveUnits,
+          M});
+    }
+  }
+
+  if (anyGpuDryRun) {
+    fn->setAttr("metreon.dry_run_gpu_peak_bytes",
+                builder.getI64IntegerAttr(totalGpuPeakBytes));
+    fn->setAttr("metreon.dry_run_gpu_naive_bytes",
+                builder.getI64IntegerAttr(totalGpuNaiveBytes));
+  }
+  if (anyHostDryRun) {
+    fn->setAttr("metreon.dry_run_host_peak_bytes",
+                builder.getI64IntegerAttr(totalHostPeakBytes));
+    fn->setAttr("metreon.dry_run_host_naive_bytes",
+                builder.getI64IntegerAttr(totalHostNaiveBytes));
+  }
+
+  // Erase all ops consuming dry-run buffers (replacing `host::load` with 0.0f)
+  // and erase the dry-run allocations themselves, leaving 0 GPU allocations/calls!
+  SmallVector<Operation *> toErase;
+  fn.walk([&](HostIntrinsicOp hi) {
+    if (auto dAttr = hi->getAttrOfType<IntegerAttr>("metreon.dropped_alloc_id");
+        dAttr && dryAllocIds.contains(dAttr.getInt())) {
+      toErase.push_back(hi);
+      return;
+    }
+    bool touchesDry = false;
+    for (Value v : hi.getOperands()) {
+      if (dryValues.contains(v)) {
+        touchesDry = true;
+        break;
+      }
+    }
+    if (touchesDry) {
+      if (hi.getKind() == "host::load" && hi.getNumResults() == 1) {
+        builder.setInsertionPoint(hi);
+        Value zero = builder.create<arith::ConstantOp>(
+            hi.getLoc(), builder.getF32FloatAttr(0.0f));
+        hi.getResult(0).replaceAllUsesWith(zero);
+      }
+      toErase.push_back(hi);
+    }
+  });
+  for (Operation *op : toErase) op->erase();
+
+  SmallVector<Operation *> dryAllocsToErase;
+  fn.walk([&](HostIntrinsicOp hi) {
+    if (auto id = hi->getAttrOfType<IntegerAttr>("metreon.alloc_id");
+        id && dryAllocIds.contains(id.getInt())) {
+      dryAllocsToErase.push_back(hi);
+    }
+  });
+  for (Operation *a : dryAllocsToErase) a->erase();
+
+  // Also erase dry-run `gpu::wait` if no live GPU loans remain anywhere in `fn`.
+  bool anyRemainingGpuLoan = false;
+  fn.walk([&](HostIntrinsicOp hi) {
+    if (hi.getKind() == "gpu::alloc" || hi.getKind() == "gpu::launch" ||
+        hi.getKind() == "gpu::upload" || hi.getKind() == "gpu::download") {
+      anyRemainingGpuLoan = true;
+    }
+  });
+  if (anyGpuDryRun && !anyRemainingGpuLoan) {
+    SmallVector<Operation *> waits;
+    fn.walk([&](HostIntrinsicOp hi) {
+      if (hi.getKind() == "gpu::wait") waits.push_back(hi);
+    });
+    for (Operation *w : waits) w->erase();
+  }
+
+  return success();
+}
+
 // Independent pre-erasure CompCert-style pairwise byte/element-disjointness
 // verifier for static slab slices.
 LogicalResult verifyFunctionSlabDisjointness(
@@ -837,9 +1415,14 @@ LogicalResult planStaticSlabArenas(ModuleOp module,
                                    std::vector<SlabPlanSummary> *outSummaries) {
   std::vector<SlabPlanSummary> localSummaries;
   for (func::FuncOp fn : module.getOps<func::FuncOp>()) {
+    if (failed(planFunctionDryRuns(fn, &localSummaries))) return failure();
+    if (failed(planFunctionRingPools(fn, &localSummaries))) return failure();
     if (failed(planFunctionSlabs(fn, &localSummaries))) return failure();
   }
-  if (!localSummaries.empty()) {
+  bool anyRealSlab = std::any_of(
+      localSummaries.begin(), localSummaries.end(),
+      [](const SlabPlanSummary &s) { return s.slabAllocId >= 0; });
+  if (anyRealSlab) {
     // Elaborate the single drop for every newly created static slab.
     if (failed(elaborateMetreonDrops(module, /*enableEarlyReclamation=*/true)))
       return failure();

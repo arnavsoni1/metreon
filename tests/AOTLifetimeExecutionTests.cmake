@@ -274,4 +274,493 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E env CUDA_DISABLE_JIT=1 ./lifetime_
 if(NOT result EQUAL 0 OR NOT stderr STREQUAL "")
     message(FATAL_ERROR "EFF-1 Class-1 algebraic-handler GPU program failed: ${result} ${stdout} ${stderr}")
 endif()
-message(STATUS "MEM-1..4 + EFF-1 zero-cost algebraic-handler GPU AoT executables verified on live CUDA")
+
+# 5. EFF-2 live CUDA execution: ONE SINGLE driver using built-in stdlib `Alloc`,
+# `GpuExec`, and `StructuredStream` (zero user effect/handler boilerplate!) runs
+# on real RTX 4050 CUDA hardware under ScopedDropArena, StaticSlabArena, AND
+# PreallocatedRingPool simply by swapping the `with { ... }` block!
+set(stdlib_driver_prefix "
+context Host::Process grants {
+    host_memory,
+    gpu_alloc,
+    gpu_free,
+    gpu_copy,
+    gpu_await,
+    gpu_launch<gpu_thread>
+} host;
+
+context Host::Loop host_loop;
+
+context Gpu::Thread grants {
+    gpu_load,
+    gpu_store
+} gpu_thread;
+
+kernel vec_scale(
+    @cx: gpu_thread;
+    src: gpu::span<f32>,
+    dst: gpu::span<f32>,
+    n: index
+) !{gpu_load, gpu_store}
+where gpu_thread allows {gpu_load, gpu_store} {
+    index i = gpu::global_id(@cx);
+    if (i < n) {
+        gpu::store(@cx; dst, i, gpu::load(@cx; src, i) * 2.0 + 1.0);
+    }
+    return;
+}
+
+procedure main(@cx: host) -> i32
+!{host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>}
+where host allows {host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>} {
+    const index n = 64;
+    handle lifetime @mem {
+        own(@mem) host::buffer<f32> h_in  = perform HostAlloc::alloc<f32>(n);
+        own(@mem) host::buffer<f32> h_out = perform HostAlloc::alloc<f32>(n);
+        own(@mem) gpu::buffer<f32>  d_in  = perform GpuAlloc::alloc<f32>(n);
+        own(@mem) gpu::buffer<f32>  d_out = perform GpuAlloc::alloc<f32>(n);
+
+        f32 cursor = 0.0;
+        for<@cx: host_loop> (index i) in 0..n {
+            host::store(@cx; mut_view(h_in), i, cursor);
+            cursor = cursor + 1.0;
+        }
+
+        handle lifetime @exec {
+            perform GpuExec::upload(mut_view(d_in), view(h_in));
+            perform GpuExec::sync();
+            perform GpuExec::launch<vec_scale>(1, 64, view(d_in), mut_view(d_out), n);
+            perform GpuExec::sync();
+            perform GpuExec::download(view(d_out), mut_view(h_out));
+        } with {
+            GpuExec => StructuredStream(@cx, @exec)
+        };
+
+        f32 expected = 1.0;
+        for<@cx: host_loop> (index i) in 0..n {
+            f32 actual = host::load(@cx; view(h_out), i);
+            f32 diff = actual - expected;
+            if (diff < -0.001 || diff > 0.001) {
+                return 1;
+            }
+            expected = expected + 2.0;
+        }
+    } with {
+")
+set(stdlib_driver_suffix "
+    };
+    return 0;
+}
+")
+
+foreach(strategy "ScopedDropArena" "StaticSlabArena")
+    set(strat_src "${stdlib_driver_prefix}        HostAlloc => ${strategy}(@cx, @mem),\n        GpuAlloc => ${strategy}(@cx, @mem)\n${stdlib_driver_suffix}")
+    compile_lifetime("${strat_src}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env CUDA_DISABLE_JIT=1 ./lifetime_scale
+        WORKING_DIRECTORY "${WORK_DIR}" RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+    if(NOT result EQUAL 0 OR NOT stderr STREQUAL "")
+        message(FATAL_ERROR "EFF-2 ${strategy} live CUDA execution failed: ${result} ${stdout} ${stderr}")
+    endif()
+endforeach()
+
+# 5b. PreallocatedRingPool live CUDA execution (0 alloc / 0 free inside 3-step loop!)
+set(ring_pool_src "
+context Host::Process grants {
+    host_memory,
+    gpu_alloc,
+    gpu_free,
+    gpu_copy,
+    gpu_await,
+    gpu_launch<gpu_thread>
+} host;
+
+context Host::Loop host_loop;
+
+context Gpu::Thread grants {
+    gpu_load,
+    gpu_store
+} gpu_thread;
+
+kernel vec_scale(
+    @cx: gpu_thread;
+    src: gpu::span<f32>,
+    dst: gpu::span<f32>,
+    n: index
+) !{gpu_load, gpu_store}
+where gpu_thread allows {gpu_load, gpu_store} {
+    index i = gpu::global_id(@cx);
+    if (i < n) {
+        gpu::store(@cx; dst, i, gpu::load(@cx; src, i) * 2.0 + 1.0);
+    }
+    return;
+}
+
+procedure main(@cx: host) -> i32
+!{host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>}
+where host allows {host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>} {
+    const index n = 64;
+    const index pool_cap = 256;
+    lifetime @outer {
+        own(@outer) gpu::buffer<f32> gpu_pool = gpu::alloc(@cx, @outer; pool_cap);
+        own(@outer) host::buffer<f32> host_pool = host::alloc(@cx, @outer; pool_cap);
+        for<@cx: host_loop> (index step) in 0..3 {
+            handle lifetime @step {
+                own(@step) host::buffer<f32> h_in  = perform HostAlloc::alloc<f32>(n);
+                own(@step) host::buffer<f32> h_out = perform HostAlloc::alloc<f32>(n);
+                own(@step) gpu::buffer<f32>  d_in  = perform GpuAlloc::alloc<f32>(n);
+                own(@step) gpu::buffer<f32>  d_out = perform GpuAlloc::alloc<f32>(n);
+
+                f32 cursor = 0.0;
+                for<@cx: host_loop> (index i) in 0..n {
+                    host::store(@cx; mut_view(h_in), i, cursor);
+                    cursor = cursor + 1.0;
+                }
+
+                handle lifetime @exec {
+                    perform GpuExec::upload(mut_view(d_in), view(h_in));
+                    perform GpuExec::sync();
+                    perform GpuExec::launch<vec_scale>(1, 64, view(d_in), mut_view(d_out), n);
+                    perform GpuExec::sync();
+                    perform GpuExec::download(view(d_out), mut_view(h_out));
+                } with {
+                    GpuExec => StructuredStream(@cx, @exec)
+                };
+
+                f32 expected = 1.0;
+                for<@cx: host_loop> (index i) in 0..n {
+                    f32 actual = host::load(@cx; view(h_out), i);
+                    f32 diff = actual - expected;
+                    if (diff < -0.001 || diff > 0.001) {
+                        return 1;
+                    }
+                    expected = expected + 2.0;
+                }
+            } with {
+                HostAlloc => PreallocatedRingPool(@cx, @step; mut_view(host_pool)),
+                GpuAlloc  => PreallocatedRingPool(@cx, @step; mut_view(gpu_pool))
+            };
+        }
+    }
+    return 0;
+}
+")
+compile_lifetime("${ring_pool_src}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env CUDA_DISABLE_JIT=1 ./lifetime_scale
+    WORKING_DIRECTORY "${WORK_DIR}" RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+if(NOT result EQUAL 0 OR NOT stderr STREQUAL "")
+    message(FATAL_ERROR "EFF-2 PreallocatedRingPool live CUDA execution failed: ${result} ${stdout} ${stderr}")
+endif()
+
+# 6. EFF-3 live CUDA execution: Class 2 abortive unwind (live GPU allocs +
+# StructuredStream auto-await on abort) AND Class 3 linear one-shot coroutines
+# (`WrapResult` LIFO post-resume unwind = 62.0 + `BoundedStream` affine abort
+# feeding live CUDA kernel)!
+set(eff3_live_src "
+context Host::Process grants {
+    host_memory,
+    gpu_alloc,
+    gpu_free,
+    gpu_copy,
+    gpu_await,
+    gpu_launch<gpu_thread>
+} host;
+
+context Host::Loop host_loop;
+
+context Gpu::Thread grants {
+    gpu_load,
+    gpu_store
+} gpu_thread;
+
+effect Error {
+    op fail(code: i32) -> void;
+}
+
+handler AbortOnError() handles Error {
+    op fail(code: i32) {
+        return code;
+    }
+}
+
+effect Yield {
+    op yield(val: f32) -> f32;
+}
+
+handler WrapResult() handles Yield {
+    op yield(val: f32) {
+        f32 r = resume(val + 1.0);
+        return r + val;
+    }
+}
+
+handler BoundedStream(limit: index) handles Yield {
+    index emitted = 0;
+    op yield(val: f32) {
+        if (emitted >= limit) {
+            return;
+        }
+        emitted = emitted + 1;
+        f32 next = resume(val * 2.0);
+        return next;
+    }
+}
+
+kernel vec_scale(
+    @cx: gpu_thread;
+    src: gpu::span<f32>,
+    dst: gpu::span<f32>,
+    n: index
+) !{gpu_load, gpu_store}
+where gpu_thread allows {gpu_load, gpu_store} {
+    index i = gpu::global_id(@cx);
+    if (i < n) {
+        gpu::store(@cx; dst, i, gpu::load(@cx; src, i) * 2.0 + 1.0);
+    }
+    return;
+}
+
+procedure run_abortable_gpu(@cx: host; bad_flag: i32) -> i32
+!{host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>}
+where host allows {host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>} {
+    const index n = 32;
+    handle {
+        handle lifetime @mem {
+            own(@mem) host::buffer<f32> h_in  = perform HostAlloc::alloc<f32>(n);
+            own(@mem) host::buffer<f32> h_out = perform HostAlloc::alloc<f32>(n);
+            own(@mem) gpu::buffer<f32>  d_in  = perform GpuAlloc::alloc<f32>(n);
+            own(@mem) gpu::buffer<f32>  d_out = perform GpuAlloc::alloc<f32>(n);
+
+            f32 cur = 1.0;
+            for<@cx: host_loop> (index i) in 0..n {
+                host::store(@cx; mut_view(h_in), i, cur);
+                cur = cur + 1.0;
+            }
+
+            handle lifetime @exec {
+                perform GpuExec::upload(mut_view(d_in), view(h_in));
+                perform GpuExec::sync();
+                perform GpuExec::launch<vec_scale>(1, 32, view(d_in), mut_view(d_out), n);
+                if (bad_flag > 0) {
+                    perform Error::fail(42);
+                }
+                perform GpuExec::sync();
+                perform GpuExec::download(view(d_out), mut_view(h_out));
+            } with {
+                GpuExec => StructuredStream(@cx, @exec)
+            };
+
+            f32 v0 = host::load(@cx; view(h_out), 0);
+            if (v0 < 2.9 || v0 > 3.1) {
+                return 9;
+            }
+        } with {
+            HostAlloc => ScopedDropArena(@cx, @mem),
+            GpuAlloc  => ScopedDropArena(@cx, @mem)
+        };
+    } with {
+        Error => AbortOnError()
+    };
+    return 0;
+}
+
+procedure eval_wrap_coro(@cx: host) -> f32 {
+    handle {
+        f32 a = perform Yield::yield(10.0);
+        f32 b = perform Yield::yield(20.0);
+        return a + b;
+    } with {
+        Yield => WrapResult()
+    };
+}
+
+procedure main(@cx: host) -> i32
+!{host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>}
+where host allows {host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>} {
+    // 6a. Class 2 abort unwinds live GPU allocs & in-flight kernel, returns 42.
+    i32 aborted_rc = run_abortable_gpu(@cx; 1);
+    if (aborted_rc != 42) {
+        return 10;
+    }
+    i32 ok_rc = run_abortable_gpu(@cx; 0);
+    if (ok_rc != 0) {
+        return 11;
+    }
+
+    // 6b. Class 3 WrapResult LIFO post-resume unwind: (11 + 21) + 20 + 10 = 62.0.
+    f32 w = eval_wrap_coro(@cx);
+    if (w < 61.9 || w > 62.1) {
+        return 12;
+    }
+
+    // 6c. Class 3 BoundedStream affine abort at limit=4 feeding live CUDA kernel!
+    const index n = 8;
+    const index lim = 4;
+    handle lifetime @mem {
+        own(@mem) host::buffer<f32> h_in  = perform HostAlloc::alloc<f32>(n);
+        own(@mem) host::buffer<f32> h_out = perform HostAlloc::alloc<f32>(n);
+        own(@mem) gpu::buffer<f32>  d_in  = perform GpuAlloc::alloc<f32>(n);
+        own(@mem) gpu::buffer<f32>  d_out = perform GpuAlloc::alloc<f32>(n);
+
+        for<@cx: host_loop> (index i) in 0..n {
+            host::store(@cx; mut_view(h_in), i, 0.0);
+        }
+
+        handle {
+            f32 cur = 1.0;
+            for<@cx: host_loop> (index i) in 0..n {
+                f32 y = perform Yield::yield(cur);
+                host::store(@cx; mut_view(h_in), i, y);
+                cur = cur + 1.0;
+            }
+        } with {
+            Yield => BoundedStream(lim)
+        };
+
+        handle lifetime @exec {
+            perform GpuExec::upload(mut_view(d_in), view(h_in));
+            perform GpuExec::sync();
+            perform GpuExec::launch<vec_scale>(1, 8, view(d_in), mut_view(d_out), n);
+            perform GpuExec::sync();
+            perform GpuExec::download(view(d_out), mut_view(h_out));
+        } with {
+            GpuExec => StructuredStream(@cx, @exec)
+        };
+
+        // First 4 elements: h_in[i] = (i+1)*2 => h_out[i] = 2*h_in[i] + 1 = {5, 9, 13, 17}.
+        // Last 4 elements (after affine abort): h_in[i] = 0 => h_out[i] = 1.0.
+        f32 v0 = host::load(@cx; view(h_out), 0);
+        f32 v3 = host::load(@cx; view(h_out), 3);
+        f32 v4 = host::load(@cx; view(h_out), 4);
+        if (v0 < 4.9 || v0 > 5.1) { return 13; }
+        if (v3 < 16.9 || v3 > 17.1) { return 14; }
+        if (v4 < 0.9 || v4 > 1.1) { return 15; }
+    } with {
+        HostAlloc => StaticSlabArena(@cx, @mem),
+        GpuAlloc  => StaticSlabArena(@cx, @mem)
+    };
+    return 0;
+}
+")
+compile_lifetime("${eff3_live_src}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env CUDA_DISABLE_JIT=1 ./lifetime_scale
+    WORKING_DIRECTORY "${WORK_DIR}" RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+if(NOT result EQUAL 0 OR NOT stderr STREQUAL "")
+    message(FATAL_ERROR "EFF-3 Class 2 abortive & Class 3 coroutine live CUDA execution failed: ${result} ${stdout} ${stderr}")
+endif()
+
+# 7. EFF-4 live RTX 4050 CUDA vs CPU Reference SwiGLU Parity:
+# ONE single context-independent polymorphic `swiglu_step` procedure executes
+# on BOTH live RTX 4050 CUDA (via `GpuGlobalTileTransfer` + `CudaTensorMath`)
+# AND Host CPU Reference (via `HostTileTransfer` + `CpuRefTensorMath`), and
+# verifies exact element-by-element numerical parity (< 1e-4) with 0 leaks!
+set(eff4_parity_src "
+context Host::Process grants {
+    host_memory,
+    gpu_alloc,
+    gpu_free,
+    gpu_copy,
+    gpu_await,
+    gpu_launch<gpu_thread>
+} host;
+
+context Host::Loop host_loop;
+
+context Gpu::Thread grants {
+    gpu_load,
+    gpu_store
+} gpu_thread;
+
+procedure swiglu_step(gate_idx: index, up_idx: index, out_idx: index) -> void
+!{TileTransfer, TensorMath} {
+    f32 gate = perform TileTransfer::load(gate_idx);
+    f32 up   = perform TileTransfer::load(up_idx);
+    f32 out  = perform TensorMath::swiglu(gate, up);
+    perform TileTransfer::store(out_idx, out);
+    return;
+}
+
+kernel swiglu_gpu(
+    @cx: gpu_thread;
+    src: gpu::span<f32>,
+    dst: gpu::span<f32>,
+    n: index
+) !{gpu_load, gpu_store}
+where gpu_thread allows {gpu_load, gpu_store} {
+    index i = gpu::global_id(@cx);
+    if (i < n) {
+        index g_idx = i * 2;
+        index u_idx = g_idx + 1;
+        handle {
+            swiglu_step(g_idx, u_idx, i);
+        } with {
+            TileTransfer => GpuGlobalTileTransfer(@cx; src, dst),
+            TensorMath   => CudaTensorMath()
+        };
+    }
+    return;
+}
+
+procedure main(@cx: host) -> i32
+!{host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>}
+where host allows {host_memory, gpu_alloc, gpu_free, gpu_copy, gpu_await, gpu_launch<gpu_thread>} {
+    const index n = 32;
+    const index in_len = 64;
+    handle lifetime @mem {
+        own(@mem) host::buffer<f32> h_in      = perform HostAlloc::alloc<f32>(in_len);
+        own(@mem) host::buffer<f32> h_cpu_out = perform HostAlloc::alloc<f32>(n);
+        own(@mem) host::buffer<f32> h_gpu_out = perform HostAlloc::alloc<f32>(n);
+        own(@mem) gpu::buffer<f32>  d_in      = perform GpuAlloc::alloc<f32>(in_len);
+        own(@mem) gpu::buffer<f32>  d_out     = perform GpuAlloc::alloc<f32>(n);
+
+        f32 cursor = -2.0;
+        for<@cx: host_loop> (index k) in 0..in_len {
+            host::store(@cx; mut_view(h_in), k, cursor);
+            cursor = cursor + 0.125;
+        }
+
+        // Run the polymorphic `swiglu_step` on Host CPU Reference!
+        for<@cx: host_loop> (index i) in 0..n {
+            index g_idx = i * 2;
+            index u_idx = g_idx + 1;
+            handle {
+                swiglu_step(g_idx, u_idx, i);
+            } with {
+                TileTransfer => HostTileTransfer(@cx; view(h_in), mut_view(h_cpu_out)),
+                TensorMath   => CpuRefTensorMath()
+            };
+        }
+
+        // Run the EXACT SAME polymorphic `swiglu_step` on live RTX 4050 CUDA!
+        handle lifetime @exec {
+            perform GpuExec::upload(mut_view(d_in), view(h_in));
+            perform GpuExec::sync();
+            perform GpuExec::launch<swiglu_gpu>(1, 32, view(d_in), mut_view(d_out), n);
+            perform GpuExec::sync();
+            perform GpuExec::download(view(d_out), mut_view(h_gpu_out));
+        } with {
+            GpuExec => StructuredStream(@cx, @exec)
+        };
+
+        // Verify exact numerical parity across all 32 elements!
+        for<@cx: host_loop> (index i) in 0..n {
+            f32 cpu_v = host::load(@cx; view(h_cpu_out), i);
+            f32 gpu_v = host::load(@cx; view(h_gpu_out), i);
+            f32 diff = gpu_v - cpu_v;
+            if (diff < -0.0001 || diff > 0.0001) {
+                return 20;
+            }
+        }
+    } with {
+        HostAlloc => StaticSlabArena(@cx, @mem),
+        GpuAlloc  => StaticSlabArena(@cx, @mem)
+    };
+    return 0;
+}
+")
+compile_lifetime("${eff4_parity_src}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env CUDA_DISABLE_JIT=1 ./lifetime_scale
+    WORKING_DIRECTORY "${WORK_DIR}" RESULT_VARIABLE result OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+if(NOT result EQUAL 0 OR NOT stderr STREQUAL "")
+    message(FATAL_ERROR "EFF-4 cross-backend SwiGLU CUDA vs CPU parity failed: ${result} ${stdout} ${stderr}")
+endif()
+message(STATUS "MEM-1..4 + EFF-1..4 full algebraic handler & cross-backend GPU executables verified on live CUDA")

@@ -4,6 +4,8 @@ namespace metreon::graphir::passes {
 
 void runDefaultPipeline(Module &module) {
   HandlerSpecializationPass{}.run(module);
+  AbortiveHandlerLoweringPass{}.run(module);
+  OneShotCoroutineLoweringPass{}.run(module);
   FusionLegalityPass{}.run(module);
   DeadTransitionEliminationPass{}.run(module);
   StateChainCollapsePass{}.run(module);

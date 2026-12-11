@@ -1,6 +1,7 @@
 (* Metreon GPU Certification Axiom Audit — every theorem must be Closed under the global context *)
 From Metreon.protocol Require Import BoundedQueueValidator.
 From Metreon.memory Require Import MemorySafetyValidator.
+From Metreon.effects Require Import EffectSoundnessValidator.
 From Metreon.gpu Require Import
   ContextTypestate
   SIMTUniformity
@@ -48,3 +49,15 @@ Print Assumptions MemorySafetyValidator.step_use_rejects_freed.
 Print Assumptions MemorySafetyValidator.step_alloc_rejects_overwrite_leak.
 Print Assumptions MemorySafetyValidator.return_rejects_live_leak.
 Print Assumptions MemorySafetyValidator.check_memory_safety_witness_sound.
+
+Print Assumptions EffectSoundnessValidator.multishot_resume_rejected.
+Print Assumptions EffectSoundnessValidator.loop_resume_rejected.
+Print Assumptions EffectSoundnessValidator.escaping_continuation_rejected.
+Print Assumptions EffectSoundnessValidator.class1_requires_exact_tail_resume.
+Print Assumptions EffectSoundnessValidator.class2_requires_zero_resume.
+Print Assumptions EffectSoundnessValidator.unhandled_perform_rejected.
+Print Assumptions EffectSoundnessValidator.missing_handler_capability_rejected.
+Print Assumptions EffectSoundnessValidator.handle_discharges_handled_effect.
+Print Assumptions EffectSoundnessValidator.escaping_capability_rejected.
+Print Assumptions EffectSoundnessValidator.residual_effect_ops_rejected.
+Print Assumptions EffectSoundnessValidator.check_effect_soundness_witness_sound.

@@ -946,6 +946,24 @@ private:
         Block *trueDest = condBr.getTrueDest();
         MLIRPathState trueState = passBranchOperands(
             condBr, condBr.getTrueDestOperands(), trueDest, curState);
+        Block *falseDest = condBr.getFalseDest();
+        MLIRPathState falseState = passBranchOperands(
+            condBr, condBr.getFalseDestOperands(), falseDest, curState);
+
+        // Path-sensitive refinement for compiler-elaborated drop-flag guards
+        // (`if (drop_flag) { free(buf); }`): matches `DropElaboration.cpp`.
+        if (auto guardId = condBr->getAttrOfType<IntegerAttr>("metreon.drop_guard_alloc_id")) {
+          for (auto &[val, info] : trueState.handles) {
+            if (Operation *defOp = val.getDefiningOp()) {
+              if (auto aid = defOp->getAttrOfType<IntegerAttr>("metreon.alloc_id");
+                  aid && aid.getInt() == guardId.getInt()) {
+                info.state = MLIRHandleState::Live;
+                falseState.handles[val].state = MLIRHandleState::Consumed;
+              }
+            }
+          }
+        }
+
         if (backedges.contains({block, trueDest})) {
           if (blockEntryStates.contains(trueDest))
             checkLoopBackedgeState(condBr, blockEntryStates[trueDest], trueState);
@@ -953,9 +971,6 @@ private:
           incoming[trueDest].push_back(std::move(trueState));
         }
 
-        Block *falseDest = condBr.getFalseDest();
-        MLIRPathState falseState = passBranchOperands(
-            condBr, condBr.getFalseDestOperands(), falseDest, curState);
         if (backedges.contains({block, falseDest})) {
           if (blockEntryStates.contains(falseDest))
             checkLoopBackedgeState(condBr, blockEntryStates[falseDest],

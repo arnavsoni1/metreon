@@ -81,6 +81,11 @@ CallableValueId resolveId(CallableValueId id, const IdMap &remap) {
   return curr;
 }
 
+CallableValueId mapId(CallableValueId id, const IdMap &idMap) {
+  auto it = idMap.find(id);
+  return it == idMap.end() ? id : it->second;
+}
+
 void remapOperandsRecursive(std::vector<CallableOperation> &ops,
                             const IdMap &remap) {
   for (auto &op : ops) {
@@ -124,7 +129,18 @@ public:
   }
 
   void run() {
-    if (handlers_.empty()) return;
+    // Run whenever user handlers OR built-in stdlib HandlerRegions exist.
+    bool hasAnyHandler = !handlers_.empty();
+    auto checkHasRegion = [&](const CallableGraph &cg) {
+      if (hasAnyHandler) return;
+      walkCallableOperations(cg.body(), [&](const CallableOperation &op) {
+        if (op.kind == CallableOperationKind::HandlerRegion) hasAnyHandler = true;
+      });
+    };
+    for (const auto &k : module_.kernelGraphs()) checkHasRegion(k);
+    for (const auto &s : module_.stageGraphs()) checkHasRegion(s);
+    for (const auto &p : module_.procedureGraphs()) checkHasRegion(p);
+    if (!hasAnyHandler) return;
 
     // Specialize kernels, stages, and existing procedures.
     for (auto &kernel : module_.kernelGraphs()) {
@@ -181,7 +197,7 @@ private:
     for (const auto &src : srcOps) {
       if (src.kind == CallableOperationKind::Resume) {
         if (!src.operands.empty()) {
-          const CallableValueId v = resolveId(src.operands.front(), idMap);
+          const CallableValueId v = mapId(src.operands.front(), idMap);
           if (resumeSlot) {
             auto assignOp = target.makeOperation(CallableOperationKind::Assign, "", src.location);
             assignOp.attributes["type"] = "void";
@@ -212,14 +228,13 @@ private:
       }
       cloned.context = contextArg ? contextArg : (src.context ? src.context : target.context());
       cloned.loopContext = src.loopContext;
-      for (const auto operand : src.operands) {
-        cloned.operands.push_back(resolveId(operand, idMap));
-      }
-
       cloneHandlerOps(target, src.initialization, cloned.initialization, idMap,
                       lifetimeArgs, contextArg, resumeSlot, directResumedValue);
       cloneHandlerOps(target, src.condition, cloned.condition, idMap,
                       lifetimeArgs, contextArg, resumeSlot, directResumedValue);
+      for (const auto operand : src.operands) {
+        cloned.operands.push_back(mapId(operand, idMap));
+      }
       cloneHandlerOps(target, src.body, cloned.body, idMap,
                       lifetimeArgs, contextArg, resumeSlot, directResumedValue);
       cloneHandlerOps(target, src.alternative, cloned.alternative, idMap,
@@ -244,15 +259,15 @@ private:
       cloned.attributes = src.attributes;
       cloned.context = src.context;
       cloned.loopContext = src.loopContext;
-      for (const auto operand : src.operands) {
-        cloned.operands.push_back(resolveId(operand, idMap));
-      }
-      for (auto b : src.handlerBindings) {
-        for (auto &opnd : b.runtimeOperands) opnd = resolveId(opnd, idMap);
-        cloned.handlerBindings.push_back(std::move(b));
-      }
       cloneProcedureBody(dst, src.initialization, cloned.initialization, idMap);
       cloneProcedureBody(dst, src.condition, cloned.condition, idMap);
+      for (const auto operand : src.operands) {
+        cloned.operands.push_back(mapId(operand, idMap));
+      }
+      for (auto b : src.handlerBindings) {
+        for (auto &opnd : b.runtimeOperands) opnd = mapId(opnd, idMap);
+        cloned.handlerBindings.push_back(std::move(b));
+      }
       cloneProcedureBody(dst, src.body, cloned.body, idMap);
       cloneProcedureBody(dst, src.alternative, cloned.alternative, idMap);
       cloneProcedureBody(dst, src.step, cloned.step, idMap);
@@ -374,9 +389,22 @@ private:
         const std::size_t savedActiveSize = active.size();
         std::vector<CallableOperation> setupEmitted;
 
+        bool regionAutoAwait = false;
+        ContextMetadataRef regionAutoAwaitCtx;
         for (auto &b : op.handlerBindings) {
           for (auto &operand : b.runtimeOperands)
             operand = resolveId(operand, valueRemap);
+          if (b.isBuiltinStdlib) {
+            ActiveClass1Handler ah;
+            ah.binding = b;
+            ah.graph = nullptr;
+            if (b.handlerName == "StructuredStream") {
+              regionAutoAwait = true;
+              regionAutoAwaitCtx = b.contextArg;
+            }
+            active.push_back(std::move(ah));
+            continue;
+          }
           const auto hIt = handlers_.find(b.handlerName);
           if (b.handlerClass == "class1_tail_resumptive" && hIt != handlers_.end()) {
             ActiveClass1Handler ah;
@@ -411,6 +439,10 @@ private:
           const auto lifeIt = op.attributes.find("lifetime");
           if (lifeIt != op.attributes.end() && !lifeIt->second.empty()) {
             op.kind = CallableOperationKind::LifetimeScope;
+            if (regionAutoAwait) {
+              op.attributes["auto_await"] = "true";
+              if (regionAutoAwaitCtx) op.context = regionAutoAwaitCtx;
+            }
             op.handlerBindings.clear();
             op.body = std::move(specializedBody);
             out.push_back(std::move(op));
@@ -435,7 +467,165 @@ private:
         const std::string opName =
             op.attributes.contains("operation") ? op.attributes.at("operation") : "";
         const auto *ah = findActiveHandler(active, alias, effName);
-        if (ah) {
+        if (ah && ah->binding.isBuiltinStdlib) {
+          // Built-in EFF-2 & EFF-4 stdlib handler specialization!
+          const std::string &hName = ah->binding.handlerName;
+          const ContextMetadataRef hCtx =
+              ah->binding.contextArg ? ah->binding.contextArg : target.context();
+          if (hName == "StructuredStream") {
+            const std::string resolvedKind =
+                op.attributes.contains("resolved_callee_kind")
+                    ? op.attributes.at("resolved_callee_kind")
+                    : "";
+            const std::string resolvedCallee =
+                op.attributes.contains("resolved_callee")
+                    ? op.attributes.at("resolved_callee")
+                    : "";
+            op.context = hCtx;
+            if (resolvedKind == "loan_release") {
+              op.kind = CallableOperationKind::LoanRelease;
+              op.name = "gpu::wait";
+              op.attributes["callee_kind"] = "loan_release";
+              op.attributes["await"] = "true";
+            } else {
+              op.kind = CallableOperationKind::LoanAcquire;
+              op.name = resolvedCallee;
+              op.attributes["callee_kind"] = "loan_acquire";
+              op.attributes["await"] = "false";
+            }
+            out.push_back(std::move(op));
+            continue;
+          }
+          if (!ah->binding.stdlibPolicy.empty()) {
+            const bool isHost = (ah->binding.stdlibSpace == "host");
+            op.kind = CallableOperationKind::Alloc;
+            op.name = isHost ? "host::alloc" : "gpu::alloc";
+            op.context = hCtx;
+            op.attributes["callee_kind"] = "alloc_buffer";
+            op.attributes["alloc_policy"] = ah->binding.stdlibPolicy;
+            if (auto lIt = ah->binding.lifetimeArgs.find("mem");
+                lIt != ah->binding.lifetimeArgs.end()) {
+              op.attributes["lifetime"] = lIt->second;
+            }
+            if (ah->binding.stdlibPolicy == "ring_pool" &&
+                !ah->binding.runtimeOperands.empty()) {
+              op.operands.push_back(ah->binding.runtimeOperands.front());
+            }
+            out.push_back(std::move(op));
+            continue;
+          }
+          // EFF-4 TileTransfer handlers: NVVM/ROCDL GPU and Host CPU!
+          if (hName == "GpuGlobalTileTransfer" || hName == "HostTileTransfer") {
+            const bool isGpu = (hName == "GpuGlobalTileTransfer");
+            const std::string calleeKind = isGpu ? "gpu_builtin" : "host_builtin";
+            const std::string loadName = isGpu ? "gpu::load" : "host::load";
+            const std::string storeName = isGpu ? "gpu::store" : "host::store";
+            const std::string effAttr =
+                isGpu ? (opName == "load" ? "gpu_load" : "gpu_store")
+                      : "host_memory";
+            op.kind = CallableOperationKind::Call;
+            op.context = hCtx;
+            op.attributes["callee_kind"] = calleeKind;
+            op.attributes["await"] = "false";
+            op.attributes["effects"] = effAttr;
+            if (opName == "load" && ah->binding.runtimeOperands.size() >= 1 &&
+                op.operands.size() >= 1) {
+              op.name = loadName;
+              op.attributes["type"] = "f32";
+              op.operands = {ah->binding.runtimeOperands[0], op.operands[0]};
+            } else if (opName == "store" &&
+                       ah->binding.runtimeOperands.size() >= 2 &&
+                       op.operands.size() >= 2) {
+              op.name = storeName;
+              op.attributes["type"] = "void";
+              op.operands = {ah->binding.runtimeOperands[1], op.operands[0],
+                             op.operands[1]};
+            }
+            out.push_back(std::move(op));
+            continue;
+          }
+          // EFF-4 TensorMath handlers: Cuda / Rocdl / CpuRef!
+          if (hName == "CudaTensorMath" || hName == "RocdlTensorMath" ||
+              hName == "CpuRefTensorMath") {
+            const std::string tgt =
+                hName == "CudaTensorMath"
+                    ? "nvvm"
+                    : (hName == "RocdlTensorMath" ? "rocdl" : "cpu_ref");
+            auto makeF32Lit = [&](const std::string &val) {
+              auto l = target.makeOperation(CallableOperationKind::Literal, "",
+                                            op.location);
+              l.attributes = {{"kind", "floating"}, {"type", "f32"}, {"value", val}};
+              l.context = hCtx;
+              const CallableValueId id = l.id;
+              out.push_back(std::move(l));
+              return id;
+            };
+            auto makeF32Bin = [&](const std::string &binOp, CallableValueId a,
+                                  CallableValueId b) {
+              auto bo = target.makeOperation(CallableOperationKind::Binary, "",
+                                             op.location);
+              bo.attributes = {{"operator", binOp},
+                               {"tensor_math_target", tgt},
+                               {"type", "f32"}};
+              bo.context = hCtx;
+              bo.operands = {a, b};
+              const CallableValueId id = bo.id;
+              out.push_back(std::move(bo));
+              return id;
+            };
+            if (opName == "fma" && op.operands.size() >= 3) {
+              const CallableValueId prod =
+                  makeF32Bin("*", op.operands[0], op.operands[1]);
+              const CallableValueId sum = makeF32Bin("+", prod, op.operands[2]);
+              valueRemap[op.id] = sum;
+              continue;
+            }
+            if ((opName == "silu" && op.operands.size() >= 1) ||
+                (opName == "swiglu" && op.operands.size() >= 2)) {
+              const CallableValueId x = op.operands[0];
+              const CallableValueId c1 = makeF32Lit("1.0");
+              const CallableValueId cHalf = makeF32Lit("0.5");
+              const CallableValueId x2 = makeF32Bin("*", x, x);
+              const CallableValueId denom = makeF32Bin("+", c1, x2);
+              const CallableValueId halfX = makeF32Bin("*", cHalf, x);
+              const CallableValueId ratio = makeF32Bin("/", halfX, denom);
+              const CallableValueId sig = makeF32Bin("+", cHalf, ratio);
+              CallableValueId res = makeF32Bin("*", x, sig);
+              if (opName == "swiglu") {
+                res = makeF32Bin("*", res, op.operands[1]);
+              }
+              valueRemap[op.id] = res;
+              continue;
+            }
+          }
+          // EFF-4 Direct Channel handlers: Host / GPU zero-cost channels!
+          if (hName == "DirectHostChannel" || hName == "DirectGpuChannel") {
+            const bool isGpu = (hName == "DirectGpuChannel");
+            op.kind = CallableOperationKind::Call;
+            op.context = hCtx;
+            op.attributes["callee_kind"] = isGpu ? "gpu_builtin" : "host_builtin";
+            op.attributes["await"] = "false";
+            op.attributes["effects"] =
+                isGpu ? (opName == "recv" ? "gpu_load" : "gpu_store")
+                      : "host_memory";
+            if (opName == "send" && ah->binding.runtimeOperands.size() >= 2 &&
+                op.operands.size() >= 1) {
+              op.name = isGpu ? "gpu::store" : "host::store";
+              op.attributes["type"] = "void";
+              op.operands = {ah->binding.runtimeOperands[0],
+                             ah->binding.runtimeOperands[1], op.operands[0]};
+            } else if (opName == "recv" &&
+                       ah->binding.runtimeOperands.size() >= 2) {
+              op.name = isGpu ? "gpu::load" : "host::load";
+              op.attributes["type"] = "f32";
+              op.operands = {ah->binding.runtimeOperands[0],
+                             ah->binding.runtimeOperands[1]};
+            }
+            out.push_back(std::move(op));
+            continue;
+          }
+        }
+        if (ah && ah->graph) {
           const HandlerOpGraph *opGraph = nullptr;
           for (const auto &cand : ah->graph->operations) {
             if (cand.name == opName) {
@@ -517,6 +707,42 @@ private:
               }
             }
             if (!matched.empty()) {
+              bool anyBuiltin = false;
+              for (const auto &ah : matched) {
+                if (ah.binding.isBuiltinStdlib || !ah.graph) anyBuiltin = true;
+              }
+              if (anyBuiltin) {
+                // Zero-cost direct inlining of effect-polymorphic helper into
+                // GPU/TPU/Host callers when backed by built-in stdlib handlers
+                // (e.g., `swiglu_tile` across NVVM, ROCDL, Mosaic TPU, CPU Ref)!
+                monomorphizedOriginals_.insert(origProc->name());
+                IdMap inlineMap;
+                std::size_t argIdx = 0;
+                for (const auto &cp : origProc->parameters()) {
+                  if (!cp.id) continue;
+                  if (argIdx < op.operands.size()) {
+                    inlineMap[*cp.id] = op.operands[argIdx++];
+                  }
+                }
+                std::vector<CallableOperation> clonedBody;
+                cloneProcedureBody(target, origProc->body(), clonedBody,
+                                   inlineMap);
+                // Strip a trailing `Return` (capturing non-void return value
+                // into `valueRemap[op.id]`) so inlined helpers continue cleanly.
+                std::optional<CallableValueId> returnedVal;
+                if (!clonedBody.empty() &&
+                    clonedBody.back().kind == CallableOperationKind::Return) {
+                  if (!clonedBody.back().operands.empty()) {
+                    returnedVal = clonedBody.back().operands.front();
+                  }
+                  clonedBody.pop_back();
+                }
+                specializeOps(target, clonedBody, out, active, valueRemap);
+                if (returnedVal) {
+                  valueRemap[op.id] = resolveId(*returnedVal, valueRemap);
+                }
+                continue;
+              }
               std::vector<CallableValueId> extraOperands;
               const std::string specName =
                   monomorphizeCallee(*origProc, matched, extraOperands);

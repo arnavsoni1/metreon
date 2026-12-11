@@ -173,6 +173,9 @@ struct HandlerBindingRecord {
   std::map<std::string, std::string> lifetimeArgs;
   ContextMetadataRef contextArg;
   SourceLocation location;
+  bool isBuiltinStdlib = false;
+  std::string stdlibSpace;
+  std::string stdlibPolicy;
 };
 
 struct CallableOperation {

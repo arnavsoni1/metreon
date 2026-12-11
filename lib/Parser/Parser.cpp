@@ -752,6 +752,17 @@ ast::Statement Parser::parseHandleStatement(bool isReturnHandle) {
         expect(lexer::TokenKind::Identifier, "an effect name or alias before `=>`").text;
     expect(lexer::TokenKind::FatArrow, "`=>` between effect name and handler constructor");
     binding.handlerName = parseQualifiedName();
+    if (consume(lexer::TokenKind::Less)) {
+      while (true) {
+        if (current_.kind == lexer::TokenKind::At) {
+          fail("parse.lifetime_in_angle_brackets",
+               "lifetimes cannot be passed inside `<...>`");
+        }
+        binding.handlerTypeArguments.push_back(parseTypeReference());
+        if (!consume(lexer::TokenKind::Comma)) break;
+      }
+      expect(lexer::TokenKind::Greater, "`>` after handler type arguments");
+    }
     expect(lexer::TokenKind::LeftParen, "`(` after handler name");
     while (current_.kind != lexer::TokenKind::RightParen) {
       binding.arguments.push_back(parseExpression());
