@@ -192,6 +192,74 @@ handler DirectGpuChannel(@cx: Context; buf: gpu::span<f32>, idx: index)
         resume(gpu::load(@cx; buf, idx));
     }
 }
+
+effect TpuDma (@exec: Lifetime) {
+    op enqueue<T>(src: view(@exec) tpu::hbm_span<T>, dst: mut_view(@exec) tpu::vmem_span<T>) -> void;
+    op wait() -> void;
+}
+
+handler TpuVmemArena(@cx: Context, @mem: Lifetime)
+    handles Alloc<tpu::vmem>(@mem)
+    requires @cx allows {tpu_vmem}
+{
+    op alloc<T>(count: index) {
+        own(@mem) tpu::vmem_tile<f32> tile = tpu::alloc_vmem(@cx, @mem; count);
+        resume(tile);
+    }
+}
+
+handler TpuSmemArena(@cx: Context, @mem: Lifetime)
+    handles Alloc<tpu::smem>(@mem)
+    requires @cx allows {tpu_smem}
+{
+    op alloc<T>(count: index) {
+        own(@mem) tpu::smem_tile<f32> tile = tpu::alloc_smem(@cx, @mem; count);
+        resume(tile);
+    }
+}
+
+handler TpuDmaStream(@cx: Context, @exec: Lifetime)
+    handles TpuDma(@exec)
+    requires @cx allows {await_completion<tpu::LocalDma>}
+{
+    op enqueue<T>(src: view(@exec) tpu::hbm_span<T>, dst: mut_view(@exec) tpu::vmem_span<T>) {
+        resume();
+    }
+    op wait() {
+        resume();
+    }
+}
+
+handler MosaicTpuTileTransfer(@cx: Context; src: tpu::vmem_span<f32>, dst: tpu::vmem_span<f32>)
+    handles TileTransfer
+    requires @cx allows {tpu_vmem}
+{
+    op load(idx: index) {
+        resume(tpu::vmem_load(@cx; src, idx));
+    }
+    op store(idx: index, val: f32) {
+        tpu::vmem_store(@cx; dst, idx, val);
+        resume();
+    }
+}
+
+handler MosaicTpuTensorMath()
+    handles TensorMath
+{
+    op fma(a: f32, b: f32, c: f32) {
+        resume(a * b + c);
+    }
+    op silu(x: f32) {
+        f32 denom = 1.0 + x * x;
+        f32 sig = 0.5 + 0.5 * x / denom;
+        resume(x * sig);
+    }
+    op swiglu(gate: f32, up: f32) {
+        f32 denom = 1.0 + gate * gate;
+        f32 sig = 0.5 + 0.5 * gate / denom;
+        resume(gate * sig * up);
+    }
+}
 )";
 
 StdlibEffectRegistry buildRegistry() {
@@ -211,36 +279,54 @@ const StdlibEffectRegistry &getStdlibEffectRegistry() {
 }
 
 bool isBuiltinStdlibEffect(std::string_view name) {
-  return name == "Alloc" || name == "GpuExec" || name == "TileTransfer" ||
-         name == "TensorMath" || name == "Channel";
+  return name == "Alloc" || name == "GpuExec" || name == "TpuDma" ||
+         name == "TileTransfer" || name == "TensorMath" || name == "Channel";
 }
 
 bool isBuiltinStdlibHandler(std::string_view name) {
   return isBuiltinAllocatorHandler(name) || name == "StructuredStream" ||
-         isBuiltinComputeOrChannelHandler(name);
+         name == "TpuDmaStream" || isBuiltinComputeOrChannelHandler(name);
 }
 
 bool isBuiltinAllocatorHandler(std::string_view name) {
   return name == "ScopedDropArena" || name == "StaticSlabArena" ||
-         name == "PreallocatedRingPool" || name == "PeakMemoryDryRun";
+         name == "PreallocatedRingPool" || name == "PeakMemoryDryRun" ||
+         name == "TpuVmemArena" || name == "TpuSmemArena";
 }
 
 bool isBuiltinComputeOrChannelHandler(std::string_view name) {
   return name == "GpuGlobalTileTransfer" || name == "HostTileTransfer" ||
-         name == "CudaTensorMath" || name == "RocdlTensorMath" ||
-         name == "CpuRefTensorMath" || name == "DirectHostChannel" ||
+         name == "MosaicTpuTileTransfer" || name == "CudaTensorMath" ||
+         name == "RocdlTensorMath" || name == "CpuRefTensorMath" ||
+         name == "MosaicTpuTensorMath" || name == "DirectHostChannel" ||
          name == "DirectGpuChannel";
 }
 
 std::string resolveStdlibAllocatorSpace(const ast::HandlerBinding &binding) {
+  const std::string hName = binding.handlerName.str();
+  if (hName == "TpuVmemArena") return "tpu::vmem";
+  if (hName == "TpuSmemArena") return "tpu::smem";
   if (!binding.handlerTypeArguments.empty()) {
     const std::string sp = binding.handlerTypeArguments.front().str();
     if (sp == "host" || sp == "host::memory" || sp == "Host") return "host";
+    if (sp == "tpu::hbm" || sp == "tpu::vmem" || sp == "tpu::smem") return sp;
     return sp;
   }
   if (binding.effectAlias.find("Host") != std::string::npos ||
       binding.effectAlias.find("host") != std::string::npos) {
     return "host";
+  }
+  if (binding.effectAlias.find("Vmem") != std::string::npos ||
+      binding.effectAlias.find("vmem") != std::string::npos) {
+    return "tpu::vmem";
+  }
+  if (binding.effectAlias.find("Smem") != std::string::npos ||
+      binding.effectAlias.find("smem") != std::string::npos) {
+    return "tpu::smem";
+  }
+  if (binding.effectAlias.find("Hbm") != std::string::npos ||
+      binding.effectAlias.find("hbm") != std::string::npos) {
+    return "tpu::hbm";
   }
   return "gpu::global";
 }
@@ -250,6 +336,8 @@ std::string stdlibAllocatorPolicy(std::string_view handlerName) {
   if (handlerName == "StaticSlabArena") return "static_slab";
   if (handlerName == "PreallocatedRingPool") return "ring_pool";
   if (handlerName == "PeakMemoryDryRun") return "dry_run";
+  if (handlerName == "TpuVmemArena") return "tpu_vmem_arena";
+  if (handlerName == "TpuSmemArena") return "tpu_smem_arena";
   return "";
 }
 

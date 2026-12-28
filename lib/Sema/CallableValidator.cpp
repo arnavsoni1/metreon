@@ -2,6 +2,7 @@
 
 #include "metreon/Basic/Diagnostic.h"
 #include "metreon/Sema/StdlibEffects.h"
+#include "metreon/Verification/TPUProfile.h"
 
 #include <algorithm>
 #include <charconv>
@@ -38,7 +39,93 @@ bool isInteger(const std::string &name) {
 }
 
 bool isFloating(const std::string &name) {
-  return name == "f16" || name == "bf16" || name == "f32" || name == "f64";
+  return name == "f16" || name == "bf16" || name == "f8e4m3fn" ||
+         name == "f32" || name == "f64";
+}
+
+bool isPositiveIntegerToken(const ast::TypeReference &ref) {
+  if (!ref.arguments.empty() || ref.name.components.size() != 1) return false;
+  const std::string &s = ref.name.components.front();
+  if (s.empty()) return false;
+  std::int64_t val = 0;
+  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+  return ec == std::errc{} && ptr == s.data() + s.size() && val > 0;
+}
+
+bool isValidShapeArg(const ast::TypeReference &ref) {
+  if (isPositiveIntegerToken(ref)) return true;
+  if (ref.name.str() == "shape" && !ref.arguments.empty()) {
+    return std::all_of(ref.arguments.begin(), ref.arguments.end(),
+                       isPositiveIntegerToken);
+  }
+  return false;
+}
+
+std::string formatTileShapeFromArgs(const std::vector<ast::TypeReference> &args) {
+  if (args.size() < 2) return "";
+  std::string out;
+  if (args.size() == 2 && args[1].name.str() == "shape") {
+    for (std::size_t i = 0; i < args[1].arguments.size(); ++i) {
+      if (i) out += "x";
+      out += args[1].arguments[i].str();
+    }
+    return out;
+  }
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    if (i > 1) out += "x";
+    out += args[i].str();
+  }
+  return out;
+}
+
+ast::TypeReference substituteTypeRef(const ast::TypeReference &ref,
+                                     const Bindings &bindings) {
+  if (ref.arguments.empty() && ref.name.components.size() == 1) {
+    if (auto it = bindings.find(ref.name.components.front());
+        it != bindings.end()) {
+      ast::TypeReference out = it->second;
+      out.location = ref.location;
+      return out;
+    }
+  }
+  ast::TypeReference out = ref;
+  for (auto &arg : out.arguments) arg = substituteTypeRef(arg, bindings);
+  return out;
+}
+
+ast::TypeReference expandTypeAliases(const ast::Module &module,
+                                     const ast::TypeReference &ref,
+                                     int depth = 0) {
+  if (depth > 16) return ref;
+  ast::TypeReference expanded = ref;
+  for (auto &arg : expanded.arguments) {
+    arg = expandTypeAliases(module, arg, depth + 1);
+  }
+  const std::string name = expanded.name.str();
+  for (const auto &alias : module.typeAliases) {
+    if (alias.name.str() != name) continue;
+    if (alias.parameters.size() != expanded.arguments.size()) {
+      fail("type_arity",
+           "type alias `" + name + "` expects " +
+               std::to_string(alias.parameters.size()) + " generic argument(s)",
+           ref.location);
+    }
+    Bindings bindings;
+    for (std::size_t i = 0; i < alias.parameters.size(); ++i) {
+      bindings[alias.parameters[i].name] = expanded.arguments[i];
+    }
+    ast::TypeReference target = substituteTypeRef(alias.target, bindings);
+    target.location = ref.location;
+    return expandTypeAliases(module, target, depth + 1);
+  }
+  return expanded;
+}
+
+ast::ValueType expandValueTypeAliases(const ast::Module &module,
+                                      const ast::ValueType &type) {
+  ast::ValueType out = type;
+  out.reference = expandTypeAliases(module, type.reference);
+  return out;
 }
 
 bool isBorrowQualifier(ast::OwnershipQualifier q) {
@@ -60,6 +147,7 @@ struct AsyncLoan {
   std::string loanLifetime;
   bool isMutable = false;
   SourceLocation location;
+  std::string tokenKey = {};
 };
 
 struct CallBorrowRecord {
@@ -114,8 +202,10 @@ private:
   void checkBorrowConflict(const std::string &rootName, bool isMutable,
                            SourceLocation location) const;
   void acquireAsyncLoans(const std::string &loanLifetime,
-                         const std::vector<CallBorrowRecord> &borrows);
-  void releaseAsyncLoans(const std::string &loanLifetime);
+                         const std::vector<CallBorrowRecord> &borrows,
+                         const std::string &tokenKey = {});
+  void releaseAsyncLoans(const std::string &loanLifetime,
+                         const std::string &tokenKey = {});
   void requireCapabilities(const std::vector<ast::TypeReference> &capabilities,
                            const ast::ContextDeclaration *context,
                            SourceLocation location) const;
@@ -322,7 +412,8 @@ void Validator::checkBorrowConflict(const std::string &rootName, bool isMutable,
 }
 
 void Validator::acquireAsyncLoans(const std::string &loanLifetime,
-                                  const std::vector<CallBorrowRecord> &borrows) {
+                                  const std::vector<CallBorrowRecord> &borrows,
+                                  const std::string &tokenKey) {
   for (const auto &rec : borrows) {
     if (!outlives(rec.bufferLifetime, loanLifetime)) {
       fail("loan_outlives_buffer",
@@ -332,17 +423,20 @@ void Validator::acquireAsyncLoans(const std::string &loanLifetime,
     }
     if (Local *root = findLocal(rec.rootLocal)) {
       root->asyncLoans.push_back(
-          AsyncLoan{loanLifetime, rec.isMutable, rec.location});
+          AsyncLoan{loanLifetime, rec.isMutable, rec.location, tokenKey});
     }
   }
 }
 
-void Validator::releaseAsyncLoans(const std::string &loanLifetime) {
+void Validator::releaseAsyncLoans(const std::string &loanLifetime,
+                                  const std::string &tokenKey) {
   for (auto &scope : scopes_) {
     for (auto &[name, local] : scope) {
       (void)name;
       std::erase_if(local.asyncLoans, [&](const AsyncLoan &loan) {
-        return loanLifetime.empty() || loan.loanLifetime == loanLifetime;
+        if (loanLifetime.empty()) return true;
+        if (loan.loanLifetime != loanLifetime) return false;
+        return tokenKey.empty() || loan.tokenKey == tokenKey;
       });
     }
   }
@@ -495,10 +589,50 @@ void Validator::validateSignature(const Callable &callable) {
     context = found->second;
     if (!context->name.components.empty() && context->name.components.back() == "Loop")
       fail("loop_context_as_execution", "loop contexts do not supply callable execution authority", parameter.location);
-    if (callable.isKernel && (context->name.components.size() < 2 ||
-                              context->name.components.front() != "Gpu")) {
-      fail("kernel_execution_context", "a kernel requires a `Gpu::` execution context",
-           parameter.location);
+    if (callable.isKernel) {
+      const bool validGpu =
+          context->name.components.size() >= 2 &&
+          context->name.components.front() == "Gpu";
+      const std::string fullCtx = context->name.str();
+      const bool validTpu =
+          (fullCtx == "Tpu::TensorCore" || fullCtx == "Tpu::VectorUnit");
+      if (!validGpu && !validTpu) {
+        fail("kernel_execution_context",
+             "a kernel requires a `Gpu::`, `Tpu::TensorCore`, or `Tpu::VectorUnit` execution context",
+             parameter.location);
+      }
+    }
+  }
+  if (declaration.tpuSchedule) {
+    const bool isTpuKernel =
+        callable.isKernel && context &&
+        !context->name.components.empty() &&
+        context->name.components.front() == "Tpu";
+    if (!isTpuKernel) {
+      fail("invalid_tpu_schedule",
+           "`grid`/`semantics`/`window` kernel schedule clauses require a `Tpu::` kernel",
+           declaration.tpuSchedule->location);
+    }
+    const auto &sched = *declaration.tpuSchedule;
+    for (std::int64_t dim : sched.iterationBounds) {
+      if (dim <= 0) {
+        fail("invalid_tpu_schedule",
+             "TPU kernel `grid(...)` dimensions must be positive",
+             sched.location);
+      }
+    }
+    for (const auto &sem : sched.dimensionSemantics) {
+      if (sem != "parallel" && sem != "arbitrary") {
+        fail("invalid_tpu_schedule",
+             "TPU kernel `semantics(...)` entries must be `parallel` or `arbitrary`",
+             sched.location);
+      }
+    }
+    if (!sched.iterationBounds.empty() && !sched.dimensionSemantics.empty() &&
+        sched.iterationBounds.size() != sched.dimensionSemantics.size()) {
+      fail("invalid_tpu_schedule",
+           "TPU kernel `grid(...)` and `semantics(...)` ranks must match",
+           sched.location);
     }
   }
   for (const auto &parameter : declaration.parameters) {
@@ -813,8 +947,10 @@ ast::ValueType Validator::expression(const ast::Expression &expr) {
   return type;
 }
 
-void Validator::match(const ast::Expression &expr, const ast::ValueType &actual,
-                      const ast::ValueType &expected, bool isReturn) {
+void Validator::match(const ast::Expression &expr, const ast::ValueType &actualIn,
+                      const ast::ValueType &expectedIn, bool isReturn) {
+  const ast::ValueType actual = expandValueTypeAliases(module_, actualIn);
+  const ast::ValueType expected = expandValueTypeAliases(module_, expectedIn);
   bool matches = actual.str() == expected.str();
   if (!matches && isBorrowQualifier(actual.ownership) &&
       actual.ownership == expected.ownership &&
@@ -1210,13 +1346,14 @@ ast::ValueType Validator::borrowBuiltin(const ast::Expression &expr) {
   const std::string rootName = rootBorrowedLocal(arg.name.str());
   checkBorrowConflict(rootName, isMut, expr.location);
 
+  const ast::ValueType targetType = expandValueTypeAliases(module_, target.type);
   ast::ValueType result;
   result.location = expr.location;
   result.ownership = isMut ? ast::OwnershipQualifier::MutView
                            : ast::OwnershipQualifier::View;
-  result.lifetime = target.type.lifetime;
-  result.reference = target.type.reference;
-  const std::string baseName = target.type.reference.name.str();
+  result.lifetime = targetType.lifetime;
+  result.reference = targetType.reference;
+  const std::string baseName = targetType.reference.name.str();
   if (baseName == "gpu::buffer") {
     result.reference.name.components = {"gpu", "span"};
   } else if (baseName == "host::buffer") {
@@ -1225,6 +1362,8 @@ ast::ValueType Validator::borrowBuiltin(const ast::Expression &expr) {
     result.reference.name.components = {"tpu", "hbm_span"};
   } else if (baseName == "tpu::vmem_tile") {
     result.reference.name.components = {"tpu", "vmem_span"};
+  } else if (baseName == "tpu::smem_tile") {
+    result.reference.name.components = {"tpu", "smem_span"};
   }
 
   analysis_.expressions[&arg].type = target.type;
@@ -1251,8 +1390,7 @@ ast::ValueType Validator::call(const ast::Expression &expr) {
   }
   if (name == "view" || name == "mut_view")
     return borrowBuiltin(expr);
-  if (name == "tpu::alloc_hbm" || name == "tpu::alloc_vmem" ||
-      name == "tpu::enqueue_dma" || name == "tpu::wait_dma")
+  if (name.starts_with("tpu::"))
     return tpuBuiltin(expr);
   if (name == "resource::construct" || name == "resource::drop" ||
       name.starts_with("resource::extract::") ||
@@ -1761,8 +1899,8 @@ ast::ValueType Validator::hostBuiltin(const ast::Expression &expr) {
 
 ast::ValueType Validator::tpuBuiltin(const ast::Expression &expr) {
   const auto name = expr.name.str();
-  if (expr.arguments.size() < 2)
-    fail("call_arity", "TPU intrinsic `" + name + "` requires `@cx` and `@life`",
+  if (expr.arguments.empty())
+    fail("call_arity", "TPU intrinsic `" + name + "` requires `@cx` context evidence",
          expr.location);
   contextArgument(expr.arguments[0]);
   if (!context_ || context_->name.components.empty() ||
@@ -1770,37 +1908,101 @@ ast::ValueType Validator::tpuBuiltin(const ast::Expression &expr) {
       context_->name.components.back() == "Loop")
     fail("tpu_execution_context", "TPU intrinsics require a `Tpu::` execution context",
          expr.location);
-  const std::string life = lifetimeArgument(expr.arguments[1]);
+
+  const std::string ctxFullName = context_->name.str();
   const auto index = simpleType("index", expr.location);
   const auto bf16 = simpleType("bf16", expr.location);
+  const auto f32 = simpleType("f32", expr.location);
   auto result = simpleType("void", expr.location);
-  if (name == "tpu::alloc_hbm" || name == "tpu::alloc_vmem") {
-    if (expr.arguments.size() != 3)
-      fail("call_arity", "`" + name + "` requires `(@cx, @mem; count)`", expr.location);
+
+  auto makeScopedGrant = [&](const std::string &grantName,
+                             std::vector<std::vector<std::string>> argPaths) {
+    ast::TypeReference g = simpleType(grantName, expr.location).reference;
+    for (auto &path : argPaths) {
+      ast::TypeReference a;
+      a.location = expr.location;
+      a.name.location = expr.location;
+      a.name.components = std::move(path);
+      g.arguments.push_back(std::move(a));
+    }
+    return g;
+  };
+
+  auto spanSpaceOf = [](const std::string &spanName) -> std::string {
+    if (spanName == "tpu::hbm_span") return "tpu::hbm";
+    if (spanName == "tpu::vmem_span") return "tpu::vmem";
+    if (spanName == "tpu::smem_span") return "tpu::smem";
+    if (spanName == "tpu::remote_hbm_span") return "tpu::remote_hbm";
+    return "";
+  };
+
+  // 1. Allocators: tpu::alloc_hbm, tpu::alloc_vmem, tpu::alloc_smem
+  if (name == "tpu::alloc_hbm" || name == "tpu::alloc_vmem" ||
+      name == "tpu::alloc_smem") {
+    if (expr.arguments.size() != 3 && expr.arguments.size() != 4)
+      fail("call_arity",
+           "`" + name + "` requires `(@cx, @mem; count)` or `(@cx, @mem; rows, cols)`",
+           expr.location);
+    const std::string life = lifetimeArgument(expr.arguments[1]);
     match(expr.arguments[2], expression(expr.arguments[2]), index);
+    if (expr.arguments.size() == 4) {
+      match(expr.arguments[3], expression(expr.arguments[3]), index);
+    }
+    ast::TypeReference elemRef = bf16.reference;
+    if (!expr.typeArguments.empty()) {
+      elemRef = expandTypeAliases(module_, expr.typeArguments.front());
+    }
     ast::ValueType bufType = simpleType("buffer", expr.location);
     bufType.ownership = ast::OwnershipQualifier::Own;
     bufType.lifetime = life;
     bufType.reference.name.components = {
-        "tpu", name == "tpu::alloc_hbm" ? "hbm_buffer" : "vmem_tile"};
-    bufType.reference.arguments = {bf16.reference};
+        "tpu", name == "tpu::alloc_hbm"
+                   ? "hbm_buffer"
+                   : (name == "tpu::alloc_vmem" ? "vmem_tile" : "smem_tile")};
+    bufType.reference.arguments.push_back(elemRef);
+    for (std::size_t i = 1; i < expr.typeArguments.size(); ++i) {
+      bufType.reference.arguments.push_back(
+          expandTypeAliases(module_, expr.typeArguments[i]));
+    }
     auto &info = analysis_.expressions[&expr];
     info.context = context_;
     info.calleeKind = "alloc_buffer";
     info.calleeName = name;
     info.lifetimeName = life;
+    info.tileShape = formatTileShapeFromArgs(bufType.reference.arguments);
     return bufType;
   }
+
+  // 2. Semaphore allocation: tpu::sem_alloc(@cx, @life)
+  if (name == "tpu::sem_alloc") {
+    if (expr.arguments.size() != 2)
+      fail("call_arity", "`tpu::sem_alloc` requires `(@cx, @life)`", expr.location);
+    const std::string life = lifetimeArgument(expr.arguments[1]);
+    const bool isSyncSem = !expr.typeArguments.empty() &&
+                           expr.typeArguments[0].str() == "sync";
+    ast::ValueType semType = simpleType("semaphore", expr.location);
+    semType.ownership = ast::OwnershipQualifier::Own;
+    semType.lifetime = life;
+    semType.reference.name.components = {
+        "tpu", isSyncSem ? "semaphore" : "dma_semaphore"};
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "tpu_builtin";
+    info.calleeName = name;
+    info.lifetimeName = life;
+    info.semaphoreDomain = isSyncSem ? "tpu::core" : "tpu::LocalDma";
+    return semType;
+  }
+
+  // 3. Bidirectional DMA issue with optional per-semaphore loan handle:
+  //    tpu::enqueue_dma(@cx, @exec; src, dst [, sem])
   if (name == "tpu::enqueue_dma") {
-    if (expr.arguments.size() != 4)
-      fail("call_arity", "`tpu::enqueue_dma` requires `(@cx, @exec; src, dst)`",
+    if (expr.arguments.size() != 4 && expr.arguments.size() != 5)
+      fail("call_arity",
+           "`tpu::enqueue_dma` requires `(@cx, @exec; src, dst)` or `(@cx, @exec; src, dst, sem)`",
            expr.location);
-    ast::TypeReference grant = simpleType("dma_copy", expr.location).reference;
-    ast::TypeReference hbmSpace = simpleType("hbm", expr.location).reference;
-    hbmSpace.name.components = {"tpu", "hbm"};
-    ast::TypeReference vmemSpace = simpleType("vmem", expr.location).reference;
-    vmemSpace.name.components = {"tpu", "vmem"};
-    grant.arguments = {hbmSpace, vmemSpace};
+    const std::string life = lifetimeArgument(expr.arguments[1]);
+    std::string srcSpace, dstSpace, tileShape, semTokenKey;
 
     const bool prevCollecting = collectingCallBorrows_;
     auto prevBorrows = std::move(activeCallBorrows_);
@@ -1808,18 +2010,28 @@ ast::ValueType Validator::tpuBuiltin(const ast::Expression &expr) {
     activeCallBorrows_.clear();
     std::vector<CallBorrowRecord> recorded;
     try {
-      const auto srcTy = expression(expr.arguments[2]);
-      const auto dstTy = expression(expr.arguments[3]);
-      if (!isBorrowQualifier(srcTy.ownership) || !srcTy.lifetime ||
-          srcTy.reference.name.str() != "tpu::hbm_span")
+      const auto srcTy = expandValueTypeAliases(module_, expression(expr.arguments[2]));
+      const auto dstTy = expandValueTypeAliases(module_, expression(expr.arguments[3]));
+      srcSpace = spanSpaceOf(srcTy.reference.name.str());
+      dstSpace = spanSpaceOf(dstTy.reference.name.str());
+      if (!isBorrowQualifier(srcTy.ownership) || !srcTy.lifetime || srcSpace.empty())
         fail("type_mismatch",
-             "`tpu::enqueue_dma` source must be `view(@life) tpu::hbm_span<...>`",
+             "`tpu::enqueue_dma` source must be `view(@life) tpu::{hbm,vmem,smem,remote_hbm}_span<...>`",
              expr.arguments[2].location);
-      if (dstTy.ownership != ast::OwnershipQualifier::MutView || !dstTy.lifetime ||
-          dstTy.reference.name.str() != "tpu::vmem_span")
+      if (dstTy.ownership != ast::OwnershipQualifier::MutView || !dstTy.lifetime || dstSpace.empty())
         fail("type_mismatch",
-             "`tpu::enqueue_dma` destination must be `mut_view(@life) tpu::vmem_span<...>`",
+             "`tpu::enqueue_dma` destination must be `mut_view(@life) tpu::{hbm,vmem,smem,remote_hbm}_span<...>`",
              expr.arguments[3].location);
+      const auto parsedSrc = verification::parseTPUMemorySpace(srcSpace);
+      const auto parsedDst = verification::parseTPUMemorySpace(dstSpace);
+      if (!parsedSrc || !parsedDst ||
+          !verification::isValidTPUDMATransfer(*parsedSrc, *parsedDst)) {
+        fail("invalid_tpu_dma_direction",
+             "unsupported TPU DMA transfer direction `" + srcSpace + " -> " + dstSpace + "`",
+             expr.location);
+      }
+      tileShape = formatTileShapeFromArgs(dstTy.reference.arguments);
+      if (tileShape.empty()) tileShape = formatTileShapeFromArgs(srcTy.reference.arguments);
       if (expr.arguments[2].kind == ast::ExpressionKind::Reference) {
         activeCallBorrows_.push_back(CallBorrowRecord{
             rootBorrowedLocal(expr.arguments[2].name.str()), false,
@@ -1830,6 +2042,27 @@ ast::ValueType Validator::tpuBuiltin(const ast::Expression &expr) {
             rootBorrowedLocal(expr.arguments[3].name.str()), true,
             *dstTy.lifetime, expr.arguments[3].location});
       }
+      if (expr.arguments.size() == 5) {
+        const auto &semArg = expr.arguments[4];
+        if (semArg.kind == ast::ExpressionKind::Reference) {
+          Local &semLocal = lookup(semArg);
+          const auto semTy = expandValueTypeAliases(module_, semLocal.type);
+          if (semTy.reference.name.str() != "tpu::dma_semaphore") {
+            fail("type_mismatch",
+                 "`tpu::enqueue_dma` semaphore argument must be `tpu::dma_semaphore`",
+                 semArg.location);
+          }
+          analysis_.expressions[&semArg].type = semLocal.type;
+          semTokenKey = semArg.name.str();
+        } else {
+          const auto semTy = expandValueTypeAliases(module_, expression(semArg));
+          if (semTy.reference.name.str() != "tpu::dma_semaphore") {
+            fail("type_mismatch",
+                 "`tpu::enqueue_dma` semaphore argument must be `tpu::dma_semaphore`",
+                 semArg.location);
+          }
+        }
+      }
       recorded = std::move(activeCallBorrows_);
     } catch (...) {
       collectingCallBorrows_ = prevCollecting;
@@ -1838,7 +2071,14 @@ ast::ValueType Validator::tpuBuiltin(const ast::Expression &expr) {
     }
     collectingCallBorrows_ = prevCollecting;
     activeCallBorrows_ = std::move(prevBorrows);
-    acquireAsyncLoans(life, recorded);
+
+    auto splitPath = [](const std::string &s) {
+      const auto pos = s.find("::");
+      return std::vector<std::string>{s.substr(0, pos), s.substr(pos + 2)};
+    };
+    const ast::TypeReference grant =
+        makeScopedGrant("dma_copy", {splitPath(srcSpace), splitPath(dstSpace)});
+    acquireAsyncLoans(life, recorded, semTokenKey);
     requireCapabilities({grant}, context_, expr.location);
     requireEffects({grant}, expr.location);
     auto &info = analysis_.expressions[&expr];
@@ -1847,26 +2087,313 @@ ast::ValueType Validator::tpuBuiltin(const ast::Expression &expr) {
     info.calleeName = name;
     info.effects = {grant};
     info.loanLifetime = life;
+    info.dmaSrcSpace = srcSpace;
+    info.dmaDstSpace = dstSpace;
+    info.semaphoreDomain =
+        (srcSpace == "tpu::remote_hbm" || dstSpace == "tpu::remote_hbm")
+            ? "tpu::RemoteDma"
+            : "tpu::LocalDma";
+    info.tileShape = tileShape;
     for (const auto &r : recorded) info.loanedBuffers.push_back(r.rootLocal);
     return result;
   }
-  // tpu::wait_dma(@cx, @exec)
-  if (expr.arguments.size() != 2)
-    fail("call_arity", "`tpu::wait_dma` requires `(@cx, @exec)`", expr.location);
-  ast::TypeReference grant = simpleType("await_completion", expr.location).reference;
-  ast::TypeReference localDma = simpleType("LocalDma", expr.location).reference;
-  localDma.name.components = {"tpu", "LocalDma"};
-  grant.arguments = {localDma};
-  releaseAsyncLoans(life);
-  requireCapabilities({grant}, context_, expr.location);
-  requireEffects({grant}, expr.location);
-  auto &info = analysis_.expressions[&expr];
-  info.context = context_;
-  info.calleeKind = "loan_release";
-  info.calleeName = name;
-  info.effects = {grant};
-  info.loanLifetime = life;
-  return result;
+
+  // 4. DMA wait with optional per-semaphore handle:
+  //    tpu::wait_dma(@cx, @exec [, sem])
+  if (name == "tpu::wait_dma") {
+    if (expr.arguments.size() != 2 && expr.arguments.size() != 3)
+      fail("call_arity",
+           "`tpu::wait_dma` requires `(@cx, @exec)` or `(@cx, @exec; sem)`",
+           expr.location);
+    const std::string life = lifetimeArgument(expr.arguments[1]);
+    std::string semTokenKey;
+    if (expr.arguments.size() == 3) {
+      const auto &semArg = expr.arguments[2];
+      if (semArg.kind == ast::ExpressionKind::Reference) {
+        Local &semLocal = lookup(semArg);
+        const auto semTy = expandValueTypeAliases(module_, semLocal.type);
+        if (semTy.reference.name.str() != "tpu::dma_semaphore") {
+          fail("type_mismatch",
+               "`tpu::wait_dma` semaphore argument must be `tpu::dma_semaphore`",
+               semArg.location);
+        }
+        analysis_.expressions[&semArg].type = semLocal.type;
+        semTokenKey = semArg.name.str();
+      } else {
+        const auto semTy = expandValueTypeAliases(module_, expression(semArg));
+        if (semTy.reference.name.str() != "tpu::dma_semaphore") {
+          fail("type_mismatch",
+               "`tpu::wait_dma` semaphore argument must be `tpu::dma_semaphore`",
+               semArg.location);
+        }
+      }
+    }
+    const bool isRemote =
+        !expr.typeArguments.empty() &&
+        (expr.typeArguments[0].str() == "tpu::RemoteDma" ||
+         expr.typeArguments[0].str() == "remote");
+    const std::string compKind = isRemote ? "RemoteDma" : "LocalDma";
+    const ast::TypeReference grant =
+        makeScopedGrant("await_completion", {{"tpu", compKind}});
+    releaseAsyncLoans(life, semTokenKey);
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "loan_release";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.loanLifetime = life;
+    info.semaphoreDomain = "tpu::" + compKind;
+    return result;
+  }
+
+  // 5. Tile slice: tpu::slice(@cx; span, row_off, col_off)
+  if (name == "tpu::slice") {
+    if (expr.arguments.size() != 4)
+      fail("call_arity", "`tpu::slice` requires `(@cx; span, row_off, col_off)`",
+           expr.location);
+    const auto spanTy = expandValueTypeAliases(module_, expression(expr.arguments[1]));
+    const std::string sp = spanSpaceOf(spanTy.reference.name.str());
+    if (sp.empty()) {
+      fail("type_mismatch",
+           "`tpu::slice` requires a `tpu::{hbm,vmem,smem,remote_hbm}_span<...>` argument",
+           expr.arguments[1].location);
+    }
+    match(expr.arguments[2], expression(expr.arguments[2]), index);
+    match(expr.arguments[3], expression(expr.arguments[3]), index);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "tpu_builtin";
+    info.calleeName = name;
+    info.tpuOpKind = "tile_slice";
+    info.dmaSrcSpace = sp;
+    info.tileShape = formatTileShapeFromArgs(spanTy.reference.arguments);
+    return spanTy;
+  }
+
+  // 6. VMEM / SMEM loads & stores (strictly forbidding direct HBM access!)
+  if (name == "tpu::vmem_load" || name == "tpu::smem_load") {
+    const bool isVmem = (name == "tpu::vmem_load");
+    if (expr.arguments.size() != 3)
+      fail("call_arity", "`" + name + "` requires `(@cx; span, idx)`", expr.location);
+    const auto spanTy = expandValueTypeAliases(module_, expression(expr.arguments[1]));
+    const std::string spName = spanTy.reference.name.str();
+    if (spName == "tpu::hbm_span" || spName == "tpu::remote_hbm_span") {
+      fail("tpu_direct_hbm_access",
+           "off-chip HBM cannot be directly loaded via `" + name + "`; issue a TPU DMA first",
+           expr.arguments[1].location);
+    }
+    const std::string expectedSpan = isVmem ? "tpu::vmem_span" : "tpu::smem_span";
+    if (spName != expectedSpan || spanTy.reference.arguments.empty()) {
+      fail("type_mismatch",
+           "`" + name + "` requires `" + expectedSpan + "<T, ...>`",
+           expr.arguments[1].location);
+    }
+    match(expr.arguments[2], expression(expr.arguments[2]), index);
+    const ast::TypeReference grant =
+        simpleType(isVmem ? "tpu_vmem" : "tpu_smem", expr.location).reference;
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    ast::ValueType elemType;
+    elemType.location = expr.location;
+    elemType.reference = spanTy.reference.arguments.front();
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "tpu_builtin";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.tpuOpKind = "tile_load";
+    info.dmaSrcSpace = isVmem ? "tpu::vmem" : "tpu::smem";
+    info.tileShape = formatTileShapeFromArgs(spanTy.reference.arguments);
+    info.tpuDtype = elemType.reference.str();
+    return elemType;
+  }
+
+  if (name == "tpu::vmem_store" || name == "tpu::smem_store") {
+    const bool isVmem = (name == "tpu::vmem_store");
+    if (expr.arguments.size() != 4)
+      fail("call_arity", "`" + name + "` requires `(@cx; span, idx, value)`", expr.location);
+    const auto spanTy = expandValueTypeAliases(module_, expression(expr.arguments[1]));
+    const std::string spName = spanTy.reference.name.str();
+    if (spName == "tpu::hbm_span" || spName == "tpu::remote_hbm_span") {
+      fail("tpu_direct_hbm_access",
+           "off-chip HBM cannot be directly stored via `" + name + "`; issue a TPU DMA writeback",
+           expr.arguments[1].location);
+    }
+    const std::string expectedSpan = isVmem ? "tpu::vmem_span" : "tpu::smem_span";
+    if (spName != expectedSpan || spanTy.reference.arguments.empty()) {
+      fail("type_mismatch",
+           "`" + name + "` requires `" + expectedSpan + "<T, ...>`",
+           expr.arguments[1].location);
+    }
+    if (spanTy.ownership == ast::OwnershipQualifier::View) {
+      fail("write_to_immutable_view",
+           "`" + name + "` cannot write through an immutable `view(...)`",
+           expr.arguments[1].location);
+    }
+    match(expr.arguments[2], expression(expr.arguments[2]), index);
+    ast::ValueType elemType;
+    elemType.location = expr.location;
+    elemType.reference = spanTy.reference.arguments.front();
+    match(expr.arguments[3], expression(expr.arguments[3]), elemType);
+    const ast::TypeReference grant =
+        simpleType(isVmem ? "tpu_vmem" : "tpu_smem", expr.location).reference;
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "tpu_builtin";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.tpuOpKind = "tile_store";
+    info.dmaDstSpace = isVmem ? "tpu::vmem" : "tpu::smem";
+    info.tileShape = formatTileShapeFromArgs(spanTy.reference.arguments);
+    info.tpuDtype = elemType.reference.str();
+    return result;
+  }
+
+  // 7. MXU Tensor Matmul: tpu::matmul(@cx; lhs, rhs, acc)
+  if (name == "tpu::matmul") {
+    if (ctxFullName == "Tpu::VectorUnit") {
+      fail("tpu_vector_unit_forbids_mxu",
+           "`tpu::matmul` requires MXU authority (`Tpu::TensorCore`), forbidden in `Tpu::VectorUnit`",
+           expr.location);
+    }
+    if (expr.arguments.size() != 4)
+      fail("call_arity", "`tpu::matmul` requires `(@cx; lhs, rhs, acc)`", expr.location);
+    const auto lhsTy = expandValueTypeAliases(module_, expression(expr.arguments[1]));
+    const auto rhsTy = expandValueTypeAliases(module_, expression(expr.arguments[2]));
+    const auto accTy = expandValueTypeAliases(module_, expression(expr.arguments[3]));
+    if (lhsTy.reference.name.str() == "tpu::hbm_span" ||
+        rhsTy.reference.name.str() == "tpu::hbm_span" ||
+        accTy.reference.name.str() == "tpu::hbm_span") {
+      fail("tpu_direct_hbm_access",
+           "`tpu::matmul` operands must reside in VMEM/VREG, not off-chip HBM",
+           expr.location);
+    }
+    std::string operandDtype = "bf16";
+    if (!expr.typeArguments.empty()) {
+      operandDtype = expr.typeArguments.front().str();
+    } else if (!lhsTy.reference.arguments.empty()) {
+      operandDtype = lhsTy.reference.arguments.front().str();
+    } else {
+      operandDtype = lhsTy.reference.str();
+    }
+    std::string accumDtype = (operandDtype == "i8") ? "i32" : "f32";
+    if (!accTy.reference.arguments.empty()) {
+      accumDtype = accTy.reference.arguments.front().str();
+    } else if (isFloating(accTy.reference.str()) || isInteger(accTy.reference.str())) {
+      accumDtype = accTy.reference.str();
+    }
+    const ast::TypeReference grant =
+        makeScopedGrant("tensor_compute", {{operandDtype}});
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "tpu_builtin";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.tpuOpKind = "tensor_matmul";
+    info.tpuDtype = operandDtype;
+    info.tpuAccumDtype = accumDtype;
+    info.tileShape = formatTileShapeFromArgs(accTy.reference.arguments);
+    return accTy;
+  }
+
+  // 8. VPU Layout Transforms & Reductions:
+  //    tpu::transpose, tpu::relayout, tpu::rotate, tpu::iota, tpu::repeat,
+  //    tpu::bitcast_vreg, tpu::reduce
+  if (name == "tpu::transpose" || name == "tpu::relayout" ||
+      name == "tpu::rotate" || name == "tpu::iota" || name == "tpu::repeat" ||
+      name == "tpu::bitcast_vreg" || name == "tpu::reduce") {
+    const bool takesTwo = (name == "tpu::rotate" || name == "tpu::repeat");
+    const std::size_t expectedArity = takesTwo ? 3u : 2u;
+    if (expr.arguments.size() != expectedArity) {
+      fail("call_arity",
+           takesTwo ? ("`" + name + "` requires `(@cx; src, count)`")
+                    : ("`" + name + "` requires `(@cx; src)`"),
+           expr.location);
+    }
+    const auto srcTy = expandValueTypeAliases(module_, expression(expr.arguments[1]));
+    if (takesTwo) {
+      match(expr.arguments[2], expression(expr.arguments[2]), index);
+    }
+    std::string elemDtype = "f32";
+    if (!expr.typeArguments.empty()) {
+      elemDtype = expr.typeArguments.front().str();
+    } else if (!srcTy.reference.arguments.empty()) {
+      elemDtype = srcTy.reference.arguments.front().str();
+    } else if (isFloating(srcTy.reference.str()) || isInteger(srcTy.reference.str())) {
+      elemDtype = srcTy.reference.str();
+    }
+    const ast::TypeReference grant =
+        makeScopedGrant("vector_compute", {{elemDtype}});
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "tpu_builtin";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.tpuDtype = elemDtype;
+    info.tileShape = formatTileShapeFromArgs(srcTy.reference.arguments);
+    if (name == "tpu::transpose") info.tpuOpKind = "tile_transpose";
+    else if (name == "tpu::reduce") info.tpuOpKind = "vector_reduce";
+    else info.tpuOpKind = "tile_relayout";
+    if (name == "tpu::reduce") {
+      return simpleType(elemDtype, expr.location);
+    }
+    if (name == "tpu::iota") {
+      return f32;
+    }
+    return srcTy;
+  }
+
+  // 9. Core / Chip Semaphores: tpu::sem_signal(@cx; sem, val) & tpu::sem_wait(@cx; sem, val)
+  if (name == "tpu::sem_signal" || name == "tpu::sem_wait") {
+    if (expr.arguments.size() != 3)
+      fail("call_arity", "`" + name + "` requires `(@cx; sem, value)`", expr.location);
+    const auto &semArg = expr.arguments[1];
+    ast::ValueType semTy;
+    if (semArg.kind == ast::ExpressionKind::Reference) {
+      Local &semLocal = lookup(semArg);
+      semTy = expandValueTypeAliases(module_, semLocal.type);
+      analysis_.expressions[&semArg].type = semLocal.type;
+    } else {
+      semTy = expandValueTypeAliases(module_, expression(semArg));
+    }
+    const std::string semName = semTy.reference.name.str();
+    if (semName != "tpu::semaphore" && semName != "tpu::dma_semaphore") {
+      fail("type_mismatch",
+           "`" + name + "` requires a `tpu::semaphore` or `tpu::dma_semaphore` handle",
+           semArg.location);
+    }
+    match(expr.arguments[2], expression(expr.arguments[2]), index);
+    const bool isChip = !expr.typeArguments.empty() &&
+                        (expr.typeArguments[0].str() == "tpu::chip" ||
+                         expr.typeArguments[0].str() == "chip");
+    const std::string scopeLeaf = isChip ? "chip" : "core";
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "tpu_builtin";
+    info.calleeName = name;
+    info.semaphoreDomain = "tpu::" + scopeLeaf;
+    if (name == "tpu::sem_signal") {
+      const ast::TypeReference grant =
+          makeScopedGrant("semaphore_signal", {{"tpu", scopeLeaf}});
+      requireCapabilities({grant}, context_, expr.location);
+      requireEffects({grant}, expr.location);
+      info.effects = {grant};
+      info.tpuOpKind = "semaphore_signal";
+    } else {
+      info.tpuOpKind = "semaphore_wait";
+    }
+    return result;
+  }
+
+  fail("unknown_tpu_builtin", "unknown TPU intrinsic `" + name + "`", expr.location);
 }
 
 ast::ValueType Validator::channelBuiltin(const ast::Expression &expr) {
@@ -2372,6 +2899,111 @@ ast::ValueType Validator::performExpr(const ast::Expression &expr) {
     }
   }
 
+  // Built-in TPU-1 `TpuDma` operations under `TpuDmaStream`: enforce async-loan
+  // discipline (`@mem outlives @exec`) and directional TPU DMA capability grants.
+  if (activeFrame && activeFrame->isBuiltinStdlib &&
+      activeFrame->builtinHandlerName == "TpuDmaStream" &&
+      effDecl->name.str() == "TpuDma") {
+    const std::string loanLife = activeFrame->lifetimeBindings.at("exec");
+    if (opName == "wait") {
+      if (!expr.arguments.empty()) {
+        fail("call_arity", "`TpuDma::wait()` takes no arguments", expr.location);
+      }
+      ast::TypeReference grant = simpleType("await_completion", expr.location).reference;
+      ast::TypeReference localDma = simpleType("LocalDma", expr.location).reference;
+      localDma.name.components = {"tpu", "LocalDma"};
+      grant.arguments = {localDma};
+      releaseAsyncLoans(loanLife);
+      requireCapabilities({grant}, context_, expr.location);
+      requireEffects({grant}, expr.location);
+      auto &info = analysis_.expressions[&expr];
+      info.context = context_;
+      info.calleeKind = "loan_release";
+      info.calleeName = "tpu::wait_dma";
+      info.effects = {grant};
+      info.loanLifetime = loanLife;
+      info.semaphoreDomain = "tpu::LocalDma";
+      return simpleType("void", expr.location);
+    }
+    if (opName == "enqueue") {
+      if (expr.arguments.size() != 2) {
+        fail("call_arity", "`TpuDma::enqueue` requires `(src, dst)`", expr.location);
+      }
+      const bool prevCollecting = collectingCallBorrows_;
+      auto prevBorrows = std::move(activeCallBorrows_);
+      collectingCallBorrows_ = true;
+      activeCallBorrows_.clear();
+      std::vector<CallBorrowRecord> recorded;
+      std::string srcSpace, dstSpace;
+      try {
+        const auto a0 = expandValueTypeAliases(module_, expression(expr.arguments[0]));
+        const auto a1 = expandValueTypeAliases(module_, expression(expr.arguments[1]));
+        auto spOf = [](const std::string &n) -> std::string {
+          if (n == "tpu::hbm_span") return "tpu::hbm";
+          if (n == "tpu::vmem_span") return "tpu::vmem";
+          if (n == "tpu::smem_span") return "tpu::smem";
+          if (n == "tpu::remote_hbm_span") return "tpu::remote_hbm";
+          return "";
+        };
+        srcSpace = spOf(a0.reference.name.str());
+        dstSpace = spOf(a1.reference.name.str());
+        if (!isBorrowQualifier(a0.ownership) || !a0.lifetime || srcSpace.empty()) {
+          fail("type_mismatch",
+               "`TpuDma::enqueue` source must be `view(@life) tpu::*_span<...>`",
+               expr.arguments[0].location);
+        }
+        if (a1.ownership != ast::OwnershipQualifier::MutView || !a1.lifetime || dstSpace.empty()) {
+          fail("type_mismatch",
+               "`TpuDma::enqueue` destination must be `mut_view(@life) tpu::*_span<...>`",
+               expr.arguments[1].location);
+        }
+        if (expr.arguments[0].kind == ast::ExpressionKind::Reference) {
+          activeCallBorrows_.push_back(CallBorrowRecord{
+              rootBorrowedLocal(expr.arguments[0].name.str()), false,
+              *a0.lifetime, expr.arguments[0].location});
+        }
+        if (expr.arguments[1].kind == ast::ExpressionKind::Reference) {
+          activeCallBorrows_.push_back(CallBorrowRecord{
+              rootBorrowedLocal(expr.arguments[1].name.str()), true,
+              *a1.lifetime, expr.arguments[1].location});
+        }
+        analysis_.expressions.at(&expr.arguments[0]).type = a0;
+        analysis_.expressions.at(&expr.arguments[1]).type = a1;
+        recorded = std::move(activeCallBorrows_);
+      } catch (...) {
+        collectingCallBorrows_ = prevCollecting;
+        activeCallBorrows_ = std::move(prevBorrows);
+        throw;
+      }
+      collectingCallBorrows_ = prevCollecting;
+      activeCallBorrows_ = std::move(prevBorrows);
+      ast::TypeReference grant = simpleType("dma_copy", expr.location).reference;
+      auto mkSp = [&](const std::string &s) {
+        const auto pos = s.find("::");
+        ast::TypeReference r;
+        r.location = expr.location;
+        r.name.location = expr.location;
+        r.name.components = {s.substr(0, pos), s.substr(pos + 2)};
+        return r;
+      };
+      grant.arguments = {mkSp(srcSpace), mkSp(dstSpace)};
+      acquireAsyncLoans(loanLife, recorded);
+      requireCapabilities({grant}, context_, expr.location);
+      requireEffects({grant}, expr.location);
+      auto &info = analysis_.expressions[&expr];
+      info.context = context_;
+      info.calleeKind = "loan_acquire";
+      info.calleeName = "tpu::enqueue_dma";
+      info.effects = {grant};
+      info.loanLifetime = loanLife;
+      info.dmaSrcSpace = srcSpace;
+      info.dmaDstSpace = dstSpace;
+      info.semaphoreDomain = "tpu::LocalDma";
+      for (const auto &r : recorded) info.loanedBuffers.push_back(r.rootLocal);
+      return simpleType("void", expr.location);
+    }
+  }
+
   // Built-in EFF-2 `GpuExec` operations under `StructuredStream`: enforce full
   // MEM-0 async-loan checking (`@mem outlives @exec`), kernel signature matching,
   // and capability grants (`gpu_copy`, `gpu_launch<K>`, `gpu_await`).
@@ -2688,6 +3320,9 @@ ast::ValueType Validator::performExpr(const ast::Expression &expr) {
       } else if (sp == "tpu::vmem") {
         out.reference.name.components = {"tpu", "vmem_tile"};
         out.reference.arguments.pop_back();
+      } else if (sp == "tpu::smem") {
+        out.reference.name.components = {"tpu", "smem_tile"};
+        out.reference.arguments.pop_back();
       }
     }
     return out;
@@ -2804,8 +3439,9 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
           analysis_.expressions.at(&arg).type = actual;
         } else if (builtin && isBuiltinComputeOrChannelHandler(hName) &&
                    (param.type.reference.str() == "host::span<f32>" ||
-                    param.type.reference.str() == "gpu::span<f32>")) {
-          const auto actual = expression(arg);
+                    param.type.reference.str() == "gpu::span<f32>" ||
+                    param.type.reference.str() == "tpu::vmem_span<f32>")) {
+          const auto actual = expandValueTypeAliases(module_, expression(arg));
           if (actual.reference.str() != param.type.reference.str()) {
             fail("type_mismatch",
                  "expected `" + param.type.reference.str() + "`, found `" +
@@ -2843,6 +3479,10 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
             caps.push_back(simpleType("gpu_alloc", binding.location).reference);
             caps.push_back(simpleType("gpu_free", binding.location).reference);
           }
+        } else if (hName == "TpuVmemArena") {
+          caps.push_back(simpleType("tpu_vmem", binding.location).reference);
+        } else if (hName == "TpuSmemArena") {
+          caps.push_back(simpleType("tpu_smem", binding.location).reference);
         } else if (hName == "PreallocatedRingPool") {
           caps.push_back(simpleType(allocSpace == "host" ? "host_memory" : "gpu_alloc",
                                     binding.location)
@@ -2879,6 +3519,12 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
         spRef.location = binding.location;
         if (allocSpace == "host") {
           spRef.name = {{"host"}, binding.location};
+        } else if (allocSpace == "tpu::vmem") {
+          spRef.name = {{"tpu", "vmem"}, binding.location};
+        } else if (allocSpace == "tpu::smem") {
+          spRef.name = {{"tpu", "smem"}, binding.location};
+        } else if (allocSpace == "tpu::hbm") {
+          spRef.name = {{"tpu", "hbm"}, binding.location};
         } else {
           spRef.name = {{"gpu", "global"}, binding.location};
         }
@@ -2892,7 +3538,7 @@ unsigned Validator::handleStmt(const ast::Statement &statement) {
           frame.lifetimeBindings[effDecl->lifetimeParameters[i].name] = pIt->second;
         }
       }
-      if (builtin && hName == "StructuredStream") {
+      if (builtin && (hName == "StructuredStream" || hName == "TpuDmaStream")) {
         if (auto lIt = frame.lifetimeBindings.find("exec");
             lIt != frame.lifetimeBindings.end()) {
           if (autoAwaitLifetimes_.insert(lIt->second).second) {
@@ -3087,8 +3733,9 @@ ast::ValueType Validator::transitionCall(const ast::Expression &expr,
 
 } // namespace
 
-void validateValueType(const ast::Module &module, const ast::ValueType &type,
+void validateValueType(const ast::Module &module, const ast::ValueType &rawType,
                        bool allowVoid) {
+  const ast::ValueType type = expandValueTypeAliases(module, rawType);
   const auto &reference = type.reference;
   const auto name = reference.name.str();
   auto declaredContext = [&](const std::string &identifier) {
@@ -3159,19 +3806,61 @@ void validateValueType(const ast::Module &module, const ast::ValueType &type,
       fail("type_arity", "wrong generic arity for `" + name + "`", type.location);
     return;
   }
-  if (name == "gpu::buffer" || name == "host::buffer" ||
-      name == "tpu::hbm_buffer" || name == "tpu::vmem_tile") {
+  if (name == "shape") {
+    if (reference.arguments.empty() ||
+        !std::all_of(reference.arguments.begin(), reference.arguments.end(),
+                     isPositiveIntegerToken)) {
+      fail("invalid_shape", "`shape<...>` requires one or more positive integer dimensions",
+           type.location);
+    }
+    return;
+  }
+  if (name == "tpu::semaphore" || name == "tpu::dma_semaphore") {
+    if (!reference.arguments.empty())
+      fail("type_arity", "`" + name + "` takes no generic arguments", type.location);
+    return;
+  }
+  if (name == "tpu::tile" || name == "tpu::vreg") {
+    if (reference.arguments.empty())
+      fail("type_arity", "`" + name + "` requires an element type argument", type.location);
+    for (std::size_t i = 1; i < reference.arguments.size(); ++i) {
+      if (!isValidShapeArg(reference.arguments[i]))
+        fail("invalid_shape", "`" + name + "` shape arguments must be positive integers or `shape<...>`",
+             reference.arguments[i].location);
+    }
+    return;
+  }
+  if (name == "gpu::buffer" || name == "host::buffer") {
     if (type.ownership != ast::OwnershipQualifier::Own)
       fail("buffer_not_owned", "buffer type `" + name + "` requires `own` or `own(@life)`", type.location);
     if (reference.arguments.size() != 1)
       fail("type_arity", "buffer type `" + name + "` requires one element type argument", type.location);
     return;
   }
-  if (name == "tpu::hbm_span" || name == "tpu::vmem_span") {
-    if (!isBorrowQualifier(type.ownership) || !type.lifetime.has_value())
-      fail("span_requires_view", "TPU span type `" + name + "` requires `view(@life)` or `mut_view(@life)`", type.location);
-    if (reference.arguments.size() != 1)
-      fail("type_arity", "TPU span type `" + name + "` requires one element type argument", type.location);
+  if (name == "tpu::hbm_buffer" || name == "tpu::vmem_tile" ||
+      name == "tpu::smem_tile") {
+    if (type.ownership != ast::OwnershipQualifier::Own)
+      fail("buffer_not_owned", "buffer type `" + name + "` requires `own` or `own(@life)`", type.location);
+    if (reference.arguments.empty())
+      fail("type_arity", "TPU buffer type `" + name + "` requires at least an element type argument", type.location);
+    for (std::size_t i = 1; i < reference.arguments.size(); ++i) {
+      if (!isValidShapeArg(reference.arguments[i]))
+        fail("invalid_shape", "TPU buffer `" + name + "` shape arguments must be positive integers or `shape<...>`",
+             reference.arguments[i].location);
+    }
+    return;
+  }
+  if (name == "tpu::hbm_span" || name == "tpu::vmem_span" ||
+      name == "tpu::smem_span" || name == "tpu::remote_hbm_span") {
+    if (type.ownership == ast::OwnershipQualifier::Own)
+      fail("span_type", "TPU span type `" + name + "` cannot be `own`; use unowned, `view(@life)`, or `mut_view(@life)`", type.location);
+    if (reference.arguments.empty())
+      fail("type_arity", "TPU span type `" + name + "` requires at least an element type argument", type.location);
+    for (std::size_t i = 1; i < reference.arguments.size(); ++i) {
+      if (!isValidShapeArg(reference.arguments[i]))
+        fail("invalid_shape", "TPU span `" + name + "` shape arguments must be positive integers or `shape<...>`",
+             reference.arguments[i].location);
+    }
     return;
   }
   if (name == "gpu::span" || name == "gpu::shared_span" || name == "host::span") {

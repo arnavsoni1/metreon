@@ -286,16 +286,35 @@ void lowerResources(const ast::Module &sourceModule, Module &module) {
 
   for (const ast::ResourcePoolDeclaration &pool : sourceModule.resourcePools) {
     std::int64_t addrSpace = 0;
+    std::string memSpace;
     if (!pool.resourceType.arguments.empty()) {
       const std::string sp = pool.resourceType.arguments.front().str();
-      if (sp == "gpu::shared") addrSpace = 3;
-      else if (sp == "gpu::global") addrSpace = 1;
-      else if (sp == "gpu::private") addrSpace = 5;
-      else addrSpace = 0;
+      if (sp == "gpu::shared") { addrSpace = 3; memSpace = "gpu::shared"; }
+      else if (sp == "gpu::global") { addrSpace = 1; memSpace = "gpu::global"; }
+      else if (sp == "gpu::private") { addrSpace = 5; memSpace = "gpu::private"; }
+      else if (sp == "tpu::hbm" || sp == "tpu::vmem" ||
+               sp == "tpu::smem" || sp == "tpu::semaphore_mem") {
+        addrSpace = 0;
+        memSpace = sp;
+      } else {
+        addrSpace = 0;
+        memSpace = "host";
+      }
+    }
+    if (memSpace.empty()) {
+      for (const auto &res : sourceModule.resources) {
+        if (res.name.str() != pool.resourceType.name.str()) continue;
+        if (res.soaPolicy == "tpu_hbm_pool") memSpace = "tpu::hbm";
+        else if (res.soaPolicy == "tpu_vmem_pool") memSpace = "tpu::vmem";
+        else if (res.soaPolicy == "tpu_smem_pool") memSpace = "tpu::smem";
+        else if (res.soaPolicy == "shared_pool") { addrSpace = 3; memSpace = "gpu::shared"; }
+        else if (res.soaPolicy == "global_pool") { addrSpace = 1; memSpace = "gpu::global"; }
+        break;
+      }
     }
     module.addResourcePool(ResourcePoolDefinition{
         pool.name, "", pool.resourceType.name.str(), addrSpace, pool.capacity,
-        pool.tileExtent, pool.location});
+        pool.tileExtent, pool.location, memSpace, pool.tileShape});
   }
 }
 
@@ -326,6 +345,37 @@ public:
                                      : isKernel ? "Gpu" : "context_independent"}};
     if (!callable.outlivesClauses.empty()) {
       sigAttrs.emplace("outlives", joinOutlivesClauses(callable.outlivesClauses));
+    }
+    if (context && !context->name.components.empty() &&
+        context->name.components.front() == "Tpu") {
+      sigAttrs.emplace("tpu_core_type", "tc");
+    }
+    if (callable.tpuSchedule) {
+      const auto &sched = *callable.tpuSchedule;
+      if (!sched.iterationBounds.empty()) {
+        std::ostringstream ss;
+        for (std::size_t i = 0; i < sched.iterationBounds.size(); ++i) {
+          if (i) ss << ", ";
+          ss << sched.iterationBounds[i];
+        }
+        sigAttrs.emplace("tpu_iteration_bounds", ss.str());
+      }
+      if (!sched.dimensionSemantics.empty()) {
+        std::ostringstream ss;
+        for (std::size_t i = 0; i < sched.dimensionSemantics.size(); ++i) {
+          if (i) ss << ", ";
+          ss << sched.dimensionSemantics[i];
+        }
+        sigAttrs.emplace("tpu_dimension_semantics", ss.str());
+      }
+      if (!sched.windowParams.empty()) {
+        std::ostringstream ss;
+        for (std::size_t i = 0; i < sched.windowParams.size(); ++i) {
+          if (i) ss << ", ";
+          ss << sched.windowParams[i];
+        }
+        sigAttrs.emplace("tpu_window_params", ss.str());
+      }
     }
     graph_.setSignature(std::move(sigAttrs), metadata);
     scopes_.emplace_back();
@@ -467,6 +517,15 @@ private:
         if (info.loanLifetime) {
           operation.attributes.emplace("loan_lifetime", *info.loanLifetime);
         }
+        if (!info.dmaSrcSpace.empty()) {
+          operation.attributes.emplace("dma_src_space", info.dmaSrcSpace);
+        }
+        if (!info.dmaDstSpace.empty()) {
+          operation.attributes.emplace("dma_dst_space", info.dmaDstSpace);
+        }
+        if (!info.semaphoreDomain.empty()) {
+          operation.attributes.emplace("semaphore_domain", info.semaphoreDomain);
+        }
         if (!info.loanedBuffers.empty()) {
           std::ostringstream joined;
           for (std::size_t idx = 0; idx < info.loanedBuffers.size(); ++idx) {
@@ -513,6 +572,15 @@ private:
       else if (info.calleeKind == "accumulator_init") opKind = CallableOperationKind::AccumulatorInit;
       else if (info.calleeKind == "accumulator_update") opKind = CallableOperationKind::AccumulatorUpdate;
       else if (info.calleeKind == "accumulator_finalize") opKind = CallableOperationKind::AccumulatorFinalize;
+      else if (info.tpuOpKind == "tile_slice") opKind = CallableOperationKind::TileSlice;
+      else if (info.tpuOpKind == "tile_load") opKind = CallableOperationKind::TileLoad;
+      else if (info.tpuOpKind == "tile_store") opKind = CallableOperationKind::TileStore;
+      else if (info.tpuOpKind == "tensor_matmul") opKind = CallableOperationKind::TensorMatmul;
+      else if (info.tpuOpKind == "tile_transpose") opKind = CallableOperationKind::TileTranspose;
+      else if (info.tpuOpKind == "tile_relayout") opKind = CallableOperationKind::TileRelayout;
+      else if (info.tpuOpKind == "vector_reduce") opKind = CallableOperationKind::VectorReduce;
+      else if (info.tpuOpKind == "semaphore_signal") opKind = CallableOperationKind::SemaphoreSignal;
+      else if (info.tpuOpKind == "semaphore_wait") opKind = CallableOperationKind::SemaphoreWait;
       else opKind = CallableOperationKind::Call;
     } else if (expression.kind == ast::ExpressionKind::Binary) {
       opKind = CallableOperationKind::Binary;
@@ -540,6 +608,24 @@ private:
       }
       if (!info.accumulatorOp.empty()) {
         operation.attributes.emplace("op", info.accumulatorOp);
+      }
+      if (!info.dmaSrcSpace.empty()) {
+        operation.attributes.emplace("dma_src_space", info.dmaSrcSpace);
+      }
+      if (!info.dmaDstSpace.empty()) {
+        operation.attributes.emplace("dma_dst_space", info.dmaDstSpace);
+      }
+      if (!info.semaphoreDomain.empty()) {
+        operation.attributes.emplace("semaphore_domain", info.semaphoreDomain);
+      }
+      if (!info.tileShape.empty()) {
+        operation.attributes.emplace("tile_shape", info.tileShape);
+      }
+      if (!info.tpuDtype.empty()) {
+        operation.attributes.emplace("dtype", info.tpuDtype);
+      }
+      if (!info.tpuAccumDtype.empty()) {
+        operation.attributes.emplace("accum_dtype", info.tpuAccumDtype);
       }
       if (info.lifetimeName) {
         operation.attributes.emplace("lifetime", *info.lifetimeName);

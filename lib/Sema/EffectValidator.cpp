@@ -243,8 +243,11 @@ void validateEffectTypeRef(const ast::Module &module,
   if ((name == "gpu::buffer" || name == "host::buffer" ||
        name == "gpu::span" || name == "host::span" ||
        name == "tpu::hbm_buffer" || name == "tpu::vmem_tile" ||
-       name == "tpu::hbm_span" || name == "tpu::vmem_span") &&
-      type.reference.arguments.size() == 1 &&
+       name == "tpu::smem_tile" || name == "tpu::hbm_span" ||
+       name == "tpu::vmem_span" || name == "tpu::smem_span" ||
+       name == "tpu::remote_hbm_span" || name == "tpu::tile" ||
+       name == "tpu::vreg") &&
+      !type.reference.arguments.empty() &&
       generics.contains(type.reference.arguments[0].str())) {
     return;
   }

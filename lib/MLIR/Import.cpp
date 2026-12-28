@@ -208,6 +208,7 @@ class Importer {
     else if (name == "index") type = builder.getIndexType();
     else if (name == "f16") type = builder.getF16Type();
     else if (name == "bf16") type = builder.getBF16Type();
+    else if (name == "f8e4m3fn") type = Float8E4M3FNType::get(&context);
     else if (name == "f32") type = builder.getF32Type();
     else if (name == "f64") type = builder.getF64Type();
     else if ((name.starts_with('i') || name.starts_with('u')) && name.size() > 1 &&
@@ -654,6 +655,10 @@ class Importer {
         attrs.push_back(named("capacity", builder.getI64IntegerAttr(*pool.capacity)));
       if (pool.tileExtent)
         attrs.push_back(named("tile_extent", builder.getI64IntegerAttr(*pool.tileExtent)));
+      if (!pool.memorySpace.empty())
+        attrs.push_back(named("memory_space", str(pool.memorySpace)));
+      if (!pool.tileShape.empty())
+        attrs.push_back(named("tile_shape", builder.getDenseI64ArrayAttr(pool.tileShape)));
       const std::string fullName =
           pool.ownerPipeline.empty() ? pool.name
                                      : (pool.ownerPipeline + "::" + pool.name);
@@ -724,9 +729,10 @@ class Importer {
           const auto calleeKind = required(op.attributes, "callee_kind");
           if (calleeKind != "procedure" && calleeKind != "stage" &&
               calleeKind != "transition" && calleeKind != "gpu_builtin" &&
-              calleeKind != "host_builtin")
+              calleeKind != "host_builtin" && calleeKind != "tpu_builtin")
             fail("unsupported call kind");
-          if (calleeKind != "gpu_builtin" && calleeKind != "host_builtin") {
+          if (calleeKind != "gpu_builtin" && calleeKind != "host_builtin" &&
+              calleeKind != "tpu_builtin") {
             attrs.push_back(named("callee", reference(op.name)));
             if (calleeKind == "transition" && !transitions.contains(op.name))
               fail("transition call has wrong callee kind");

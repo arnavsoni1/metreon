@@ -337,8 +337,8 @@ void testStdlibReferenceFileValidates(const std::string &path) {
                         std::istreambuf_iterator<char>());
   metreon::parser::Parser p(src);
   const auto ast = p.parseModule();
-  check(ast.effects.size() == 5 && ast.handlers.size() == 12,
-        "expected 5 effects and 12 handlers in stdlib/effects.mtr");
+  check(ast.effects.size() == 6 && ast.handlers.size() == 17,
+        "expected 6 effects and 17 handlers in stdlib/effects.mtr");
   const auto effAnalysis = metreon::sema::validateEffectsAndHandlers(ast);
   for (const auto &h : ast.handlers) {
     check(effAnalysis.handlerClasses.at(&h) ==

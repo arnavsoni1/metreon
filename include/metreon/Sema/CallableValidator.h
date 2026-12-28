@@ -27,6 +27,14 @@ struct ExpressionInfo {
   std::string resourceField;
   std::string accumulatorScope;
   std::string accumulatorOp;
+  // TPU DMA, tile, compute, and semaphore metadata resolved by Sema (TPU-1).
+  std::string dmaSrcSpace;
+  std::string dmaDstSpace;
+  std::string semaphoreDomain;
+  std::string tileShape;
+  std::string tpuDtype;
+  std::string tpuAccumDtype;
+  std::string tpuOpKind;
 };
 
 struct CallableAnalysis {

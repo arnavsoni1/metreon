@@ -161,7 +161,10 @@ enum class CallableOperationKind {
   LifetimeScope, Alloc, BorrowView, LoanAcquire, LoanRelease,
   HandlerRegion, Perform, Resume,
   ResourceConstruct, ResourceFieldRead, ResourceFieldWrite, ResourceDrop,
-  AccumulatorInit, AccumulatorUpdate, AccumulatorFinalize
+  AccumulatorInit, AccumulatorUpdate, AccumulatorFinalize,
+  TileSlice, TileLoad, TileStore, TensorMatmul,
+  TileTranspose, TileRelayout, VectorReduce,
+  SemaphoreSignal, SemaphoreWait
 };
 
 struct HandlerBindingRecord {
@@ -244,6 +247,8 @@ struct ResourcePoolDefinition {
   std::optional<std::int64_t> capacity;
   std::optional<std::int64_t> tileExtent;
   SourceLocation location;
+  std::string memorySpace = {};
+  std::vector<std::int64_t> tileShape = {};
 };
 
 struct ResourceStateNode {

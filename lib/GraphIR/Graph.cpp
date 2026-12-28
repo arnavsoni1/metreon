@@ -56,6 +56,15 @@ const char *callableOperationKindName(CallableOperationKind kind) {
   case CallableOperationKind::AccumulatorInit: return "accumulator_init";
   case CallableOperationKind::AccumulatorUpdate: return "accumulator_update";
   case CallableOperationKind::AccumulatorFinalize: return "accumulator_finalize";
+  case CallableOperationKind::TileSlice: return "tile_slice";
+  case CallableOperationKind::TileLoad: return "tile_load";
+  case CallableOperationKind::TileStore: return "tile_store";
+  case CallableOperationKind::TensorMatmul: return "tensor_matmul";
+  case CallableOperationKind::TileTranspose: return "tile_transpose";
+  case CallableOperationKind::TileRelayout: return "tile_relayout";
+  case CallableOperationKind::VectorReduce: return "vector_reduce";
+  case CallableOperationKind::SemaphoreSignal: return "semaphore_signal";
+  case CallableOperationKind::SemaphoreWait: return "semaphore_wait";
   }
   throw std::logic_error("unknown callable operation kind");
 }

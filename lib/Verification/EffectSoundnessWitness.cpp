@@ -225,6 +225,13 @@ std::string exportCertifiedEffectWitness(
             capIds.id(b.stdlibSpace == "host" ? "host_memory" : "gpu_alloc"));
       } else if (b.handlerName == "StructuredStream") {
         caps.push_back(capIds.id("gpu_await"));
+      } else if (b.handlerName == "TpuDmaStream") {
+        caps.push_back(capIds.id("await_completion<tpu::LocalDma>"));
+      } else if (b.handlerName == "TpuVmemArena" ||
+                 b.handlerName == "MosaicTpuTileTransfer") {
+        caps.push_back(capIds.id("tpu_vmem"));
+      } else if (b.handlerName == "TpuSmemArena") {
+        caps.push_back(capIds.id("tpu_smem"));
       } else if (b.handlerName == "GpuGlobalTileTransfer") {
         caps.push_back(capIds.id("gpu_load"));
         caps.push_back(capIds.id("gpu_store"));

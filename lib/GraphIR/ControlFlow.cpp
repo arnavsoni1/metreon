@@ -253,6 +253,15 @@ private:
       case CallableOperationKind::AccumulatorInit:
       case CallableOperationKind::AccumulatorUpdate:
       case CallableOperationKind::AccumulatorFinalize:
+      case CallableOperationKind::TileSlice:
+      case CallableOperationKind::TileLoad:
+      case CallableOperationKind::TileStore:
+      case CallableOperationKind::TensorMatmul:
+      case CallableOperationKind::TileTranspose:
+      case CallableOperationKind::TileRelayout:
+      case CallableOperationKind::VectorReduce:
+      case CallableOperationKind::SemaphoreSignal:
+      case CallableOperationKind::SemaphoreWait:
         graph_.blocks[*current].operations.push_back(operation.id);
         break;
       }

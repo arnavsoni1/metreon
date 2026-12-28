@@ -398,7 +398,8 @@ private:
             ActiveClass1Handler ah;
             ah.binding = b;
             ah.graph = nullptr;
-            if (b.handlerName == "StructuredStream") {
+            if (b.handlerName == "StructuredStream" ||
+                b.handlerName == "TpuDmaStream") {
               regionAutoAwait = true;
               regionAutoAwaitCtx = b.contextArg;
             }
@@ -472,7 +473,8 @@ private:
           const std::string &hName = ah->binding.handlerName;
           const ContextMetadataRef hCtx =
               ah->binding.contextArg ? ah->binding.contextArg : target.context();
-          if (hName == "StructuredStream") {
+          if (hName == "StructuredStream" || hName == "TpuDmaStream") {
+            const bool isTpuDma = (hName == "TpuDmaStream");
             const std::string resolvedKind =
                 op.attributes.contains("resolved_callee_kind")
                     ? op.attributes.at("resolved_callee_kind")
@@ -484,12 +486,14 @@ private:
             op.context = hCtx;
             if (resolvedKind == "loan_release") {
               op.kind = CallableOperationKind::LoanRelease;
-              op.name = "gpu::wait";
+              op.name = isTpuDma ? "tpu::wait_dma" : "gpu::wait";
               op.attributes["callee_kind"] = "loan_release";
               op.attributes["await"] = "true";
             } else {
               op.kind = CallableOperationKind::LoanAcquire;
-              op.name = resolvedCallee;
+              op.name = resolvedCallee.empty()
+                            ? (isTpuDma ? "tpu::enqueue_dma" : resolvedCallee)
+                            : resolvedCallee;
               op.attributes["callee_kind"] = "loan_acquire";
               op.attributes["await"] = "false";
             }
@@ -497,12 +501,17 @@ private:
             continue;
           }
           if (!ah->binding.stdlibPolicy.empty()) {
-            const bool isHost = (ah->binding.stdlibSpace == "host");
+            const std::string &sp = ah->binding.stdlibSpace;
             op.kind = CallableOperationKind::Alloc;
-            op.name = isHost ? "host::alloc" : "gpu::alloc";
+            if (sp == "host") op.name = "host::alloc";
+            else if (sp == "tpu::vmem") op.name = "tpu::alloc_vmem";
+            else if (sp == "tpu::smem") op.name = "tpu::alloc_smem";
+            else if (sp == "tpu::hbm") op.name = "tpu::alloc_hbm";
+            else op.name = "gpu::alloc";
             op.context = hCtx;
             op.attributes["callee_kind"] = "alloc_buffer";
             op.attributes["alloc_policy"] = ah->binding.stdlibPolicy;
+            op.attributes["memory_space"] = sp;
             if (auto lIt = ah->binding.lifetimeArgs.find("mem");
                 lIt != ah->binding.lifetimeArgs.end()) {
               op.attributes["lifetime"] = lIt->second;
@@ -514,20 +523,36 @@ private:
             out.push_back(std::move(op));
             continue;
           }
-          // EFF-4 TileTransfer handlers: NVVM/ROCDL GPU and Host CPU!
-          if (hName == "GpuGlobalTileTransfer" || hName == "HostTileTransfer") {
+          // EFF-4 & TPU-1 TileTransfer handlers: GPU, Host, and Mosaic TPU!
+          if (hName == "GpuGlobalTileTransfer" || hName == "HostTileTransfer" ||
+              hName == "MosaicTpuTileTransfer") {
             const bool isGpu = (hName == "GpuGlobalTileTransfer");
-            const std::string calleeKind = isGpu ? "gpu_builtin" : "host_builtin";
-            const std::string loadName = isGpu ? "gpu::load" : "host::load";
-            const std::string storeName = isGpu ? "gpu::store" : "host::store";
+            const bool isTpu = (hName == "MosaicTpuTileTransfer");
+            const std::string calleeKind =
+                isTpu ? "tpu_builtin"
+                      : (isGpu ? "gpu_builtin" : "host_builtin");
+            const std::string loadName =
+                isTpu ? "tpu::vmem_load"
+                      : (isGpu ? "gpu::load" : "host::load");
+            const std::string storeName =
+                isTpu ? "tpu::vmem_store"
+                      : (isGpu ? "gpu::store" : "host::store");
             const std::string effAttr =
-                isGpu ? (opName == "load" ? "gpu_load" : "gpu_store")
-                      : "host_memory";
-            op.kind = CallableOperationKind::Call;
+                isTpu ? "tpu_vmem"
+                      : (isGpu ? (opName == "load" ? "gpu_load" : "gpu_store")
+                               : "host_memory");
+            op.kind = isTpu
+                          ? (opName == "load" ? CallableOperationKind::TileLoad
+                                              : CallableOperationKind::TileStore)
+                          : CallableOperationKind::Call;
             op.context = hCtx;
             op.attributes["callee_kind"] = calleeKind;
             op.attributes["await"] = "false";
             op.attributes["effects"] = effAttr;
+            if (isTpu) {
+              if (opName == "load") op.attributes["dma_src_space"] = "tpu::vmem";
+              else op.attributes["dma_dst_space"] = "tpu::vmem";
+            }
             if (opName == "load" && ah->binding.runtimeOperands.size() >= 1 &&
                 op.operands.size() >= 1) {
               op.name = loadName;
@@ -544,13 +569,16 @@ private:
             out.push_back(std::move(op));
             continue;
           }
-          // EFF-4 TensorMath handlers: Cuda / Rocdl / CpuRef!
+          // EFF-4 & TPU-1 TensorMath handlers: Cuda / Rocdl / CpuRef / MosaicTpu!
           if (hName == "CudaTensorMath" || hName == "RocdlTensorMath" ||
-              hName == "CpuRefTensorMath") {
+              hName == "CpuRefTensorMath" || hName == "MosaicTpuTensorMath") {
             const std::string tgt =
                 hName == "CudaTensorMath"
                     ? "nvvm"
-                    : (hName == "RocdlTensorMath" ? "rocdl" : "cpu_ref");
+                    : (hName == "RocdlTensorMath"
+                           ? "rocdl"
+                           : (hName == "MosaicTpuTensorMath" ? "mosaic_tpu"
+                                                             : "cpu_ref"));
             auto makeF32Lit = [&](const std::string &val) {
               auto l = target.makeOperation(CallableOperationKind::Literal, "",
                                             op.location);

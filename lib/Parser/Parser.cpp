@@ -27,6 +27,10 @@ ast::Module Parser::parseModule() {
       module.handlers.push_back(parseHandlerDeclaration());
       continue;
     }
+    if (current_.kind == lexer::TokenKind::Identifier && current_.text == "type") {
+      module.typeAliases.push_back(parseTypeAliasDeclaration());
+      continue;
+    }
     if (current_.kind == lexer::TokenKind::KeywordContext) {
       module.contexts.push_back(parseContextDeclaration());
       continue;
@@ -73,6 +77,57 @@ ast::CallableDeclaration Parser::parseCallableDeclaration(bool isKernel) {
     declaration.effects = parseEffectSet();
   }
   parseWhereClauses(declaration.allowsClauses, declaration.outlivesClauses);
+  if (isKernel) {
+    while (current_.kind == lexer::TokenKind::Identifier &&
+           (current_.text == "grid" || current_.text == "semantics" ||
+            current_.text == "window")) {
+      if (!declaration.tpuSchedule) {
+        declaration.tpuSchedule = ast::TPUKernelSchedule{};
+        declaration.tpuSchedule->location = current_.location;
+      }
+      const std::string clause = current_.text;
+      advance();
+      expect(lexer::TokenKind::LeftParen, "`(` after `" + clause + "`");
+      if (clause == "grid") {
+        while (current_.kind != lexer::TokenKind::RightParen) {
+          const lexer::Token dim = expect(lexer::TokenKind::IntegerLiteral,
+                                          "a positive integer grid dimension");
+          declaration.tpuSchedule->iterationBounds.push_back(std::stoll(dim.text));
+          if (!consume(lexer::TokenKind::Comma)) break;
+        }
+      } else if (clause == "semantics") {
+        while (current_.kind != lexer::TokenKind::RightParen) {
+          const lexer::Token sem = expect(lexer::TokenKind::Identifier,
+                                          "`parallel` or `arbitrary`");
+          declaration.tpuSchedule->dimensionSemantics.push_back(sem.text);
+          if (!consume(lexer::TokenKind::Comma)) break;
+        }
+      } else if (clause == "window") {
+        while (current_.kind != lexer::TokenKind::RightParen) {
+          const lexer::Token argName =
+              expect(lexer::TokenKind::Identifier, "a kernel parameter name");
+          expect(lexer::TokenKind::Colon, "`:` after window parameter name");
+          expect(lexer::TokenKind::LeftBracket, "`[` before window tile shape");
+          std::string spec = argName.text + ":[";
+          bool firstDim = true;
+          while (current_.kind != lexer::TokenKind::RightBracket) {
+            if (!firstDim) spec += ",";
+            firstDim = false;
+            const lexer::Token dim = expect(
+                lexer::TokenKind::IntegerLiteral,
+                "an integer tile dimension in window spec");
+            spec += dim.text;
+            if (!consume(lexer::TokenKind::Comma)) break;
+          }
+          expect(lexer::TokenKind::RightBracket, "`]` after window tile shape");
+          spec += "]";
+          declaration.tpuSchedule->windowParams.push_back(std::move(spec));
+          if (!consume(lexer::TokenKind::Comma)) break;
+        }
+      }
+      expect(lexer::TokenKind::RightParen, "`)` after `" + clause + "` clause");
+    }
+  }
   declaration.body = parseBlock();
   consume(lexer::TokenKind::Semicolon);
   return declaration;
@@ -236,6 +291,30 @@ ast::Statement Parser::parseStatement() {
     statement.kind = ast::StatementKind::Call;
     statement.expression = parseNamedExpression(std::move(name));
     expect(lexer::TokenKind::Semicolon, "`;` after a call");
+  } else if (!isConstant && !isOwned && current_.kind == lexer::TokenKind::Less) {
+    std::vector<ast::TypeReference> callTypeArgs;
+    if (tryParseCallTypeArguments(callTypeArgs)) {
+      ast::Expression callExpr;
+      callExpr.location = name.location;
+      callExpr.name = std::move(name);
+      callExpr.typeArguments = std::move(callTypeArgs);
+      callExpr.kind = ast::ExpressionKind::Call;
+      expect(lexer::TokenKind::LeftParen, "`(` after call type arguments");
+      while (current_.kind != lexer::TokenKind::RightParen) {
+        callExpr.arguments.push_back(parseExpression());
+        if (!consume(lexer::TokenKind::Comma) && !consume(lexer::TokenKind::Semicolon)) {
+          break;
+        }
+      }
+      expect(lexer::TokenKind::RightParen, "`)` after call arguments");
+      statement.kind = ast::StatementKind::Call;
+      statement.expression = std::move(callExpr);
+      expect(lexer::TokenKind::Semicolon, "`;` after a call");
+    } else {
+      type.reference = parseTypeReference(std::move(name));
+      statement.kind = ast::StatementKind::Variable;
+      statement.variable = parseVariableDeclaration(std::move(type), isConstant);
+    }
   } else {
     type.reference = parseTypeReference(std::move(name));
     statement.kind = ast::StatementKind::Variable;
@@ -412,11 +491,53 @@ ast::Expression Parser::parsePrimary() {
   return expression;
 }
 
+bool Parser::tryParseCallTypeArguments(std::vector<ast::TypeReference> &out) {
+  if (current_.kind != lexer::TokenKind::Less) return false;
+  const auto savedLexer = lexer_;
+  const auto savedToken = current_;
+  try {
+    advance(); // consume `<`
+    if (current_.kind == lexer::TokenKind::Greater ||
+        current_.kind == lexer::TokenKind::At) {
+      lexer_ = savedLexer;
+      current_ = savedToken;
+      return false;
+    }
+    std::vector<ast::TypeReference> parsed;
+    while (true) {
+      parsed.push_back(parseTypeReference());
+      if (!consume(lexer::TokenKind::Comma)) break;
+    }
+    if (current_.kind != lexer::TokenKind::Greater) {
+      lexer_ = savedLexer;
+      current_ = savedToken;
+      return false;
+    }
+    advance(); // consume `>`
+    if (current_.kind != lexer::TokenKind::LeftParen) {
+      lexer_ = savedLexer;
+      current_ = savedToken;
+      return false;
+    }
+    out = std::move(parsed);
+    return true;
+  } catch (const DiagnosticError &) {
+    lexer_ = savedLexer;
+    current_ = savedToken;
+    return false;
+  }
+}
+
 ast::Expression Parser::parseNamedExpression(ast::QualifiedName name) {
   ast::Expression expression;
   expression.location = name.location;
   expression.name = std::move(name);
   expression.kind = ast::ExpressionKind::Reference;
+  std::vector<ast::TypeReference> typeArgs;
+  const bool hasTypeArgs = tryParseCallTypeArguments(typeArgs);
+  if (hasTypeArgs) {
+    expression.typeArguments = std::move(typeArgs);
+  }
   if (consume(lexer::TokenKind::LeftParen)) {
     expression.kind = ast::ExpressionKind::Call;
     while (current_.kind != lexer::TokenKind::RightParen) {
@@ -842,6 +963,43 @@ ast::Expression Parser::parsePerformExpression() {
   return expr;
 }
 
+ast::TypeAliasDeclaration Parser::parseTypeAliasDeclaration() {
+  const lexer::Token typeTok = expectWord("type");
+  ast::TypeAliasDeclaration decl;
+  decl.location = typeTok.location;
+  decl.name = parseQualifiedName();
+  if (consume(lexer::TokenKind::Less)) {
+    if (current_.kind == lexer::TokenKind::Greater) {
+      fail("parse.empty_generic_parameters",
+           "generic parameter lists cannot be empty");
+    }
+    while (true) {
+      if (current_.kind == lexer::TokenKind::At) {
+        fail("parse.lifetime_in_angle_brackets",
+             "lifetimes cannot be declared inside `<...>`");
+      }
+      const lexer::Token paramName =
+          expect(lexer::TokenKind::Identifier, "a type alias parameter name");
+      ast::TypeReference constraint;
+      constraint.location = paramName.location;
+      if (consume(lexer::TokenKind::Colon)) {
+        constraint = parseTypeReference();
+      } else {
+        constraint.name.location = paramName.location;
+        constraint.name.components.push_back("Type");
+      }
+      decl.parameters.push_back(ast::ContextParameter{
+          paramName.text, std::move(constraint), paramName.location});
+      if (!consume(lexer::TokenKind::Comma)) break;
+    }
+    expect(lexer::TokenKind::Greater, "`>` after type alias parameters");
+  }
+  expect(lexer::TokenKind::Equal, "`=` after type alias name");
+  decl.target = parseTypeReference();
+  expect(lexer::TokenKind::Semicolon, "`;` after type alias declaration");
+  return decl;
+}
+
 ast::ContextDeclaration Parser::parseContextDeclaration() {
   const lexer::Token contextToken =
       expect(lexer::TokenKind::KeywordContext, "`context`");
@@ -952,6 +1110,18 @@ ast::ResourcePoolDeclaration Parser::parseResourcePoolDeclaration() {
     }
     const lexer::Token prop =
         expect(lexer::TokenKind::Identifier, "a resource pool property name");
+    if (prop.text == "tile_shape") {
+      expect(lexer::TokenKind::LeftBracket, "`[` before `tile_shape` dimensions");
+      while (current_.kind != lexer::TokenKind::RightBracket) {
+        const lexer::Token dim = expect(lexer::TokenKind::IntegerLiteral,
+                                        "an integer dimension in `tile_shape`");
+        decl.tileShape.push_back(std::stoll(dim.text));
+        if (!consume(lexer::TokenKind::Comma)) break;
+      }
+      expect(lexer::TokenKind::RightBracket, "`]` after `tile_shape` dimensions");
+      expect(lexer::TokenKind::Semicolon, "`;` after resource pool property");
+      continue;
+    }
     const lexer::Token val =
         expect(lexer::TokenKind::IntegerLiteral, "an integer value for `" + prop.text + "`");
     const std::int64_t parsed = std::stoll(val.text);
@@ -962,7 +1132,7 @@ ast::ResourcePoolDeclaration Parser::parseResourcePoolDeclaration() {
     } else {
       fail("parse.unknown_pool_property",
            "unknown resource pool property `" + prop.text +
-               "` (expected `capacity` or `tile_extent`)");
+               "` (expected `capacity`, `tile_extent`, or `tile_shape`)");
     }
     expect(lexer::TokenKind::Semicolon, "`;` after resource pool property");
   }
@@ -1068,6 +1238,15 @@ ast::QualifiedName Parser::parseQualifiedName() {
 }
 
 ast::TypeReference Parser::parseTypeReference() {
+  if (current_.kind == lexer::TokenKind::IntegerLiteral) {
+    const lexer::Token num = current_;
+    advance();
+    ast::TypeReference literalRef;
+    literalRef.location = num.location;
+    literalRef.name.location = num.location;
+    literalRef.name.components.push_back(num.text);
+    return literalRef;
+  }
   return parseTypeReference(parseQualifiedName());
 }
 

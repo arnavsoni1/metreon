@@ -246,6 +246,20 @@ struct AllowsClause {
   }
 };
 
+struct TypeAliasDeclaration {
+  QualifiedName name;
+  std::vector<ContextParameter> parameters;
+  TypeReference target;
+  SourceLocation location;
+};
+
+struct TPUKernelSchedule {
+  std::vector<std::int64_t> iterationBounds;
+  std::vector<std::string> dimensionSemantics;
+  std::vector<std::string> windowParams;
+  SourceLocation location;
+};
+
 // Kernels and procedures share a body grammar. Module membership preserves the
 // declaration kind; only procedures have an explicit result type in source.
 struct CallableDeclaration {
@@ -255,6 +269,7 @@ struct CallableDeclaration {
   std::vector<TypeReference> effects;
   std::vector<AllowsClause> allowsClauses;
   std::vector<OutlivesClause> outlivesClauses;
+  std::optional<TPUKernelSchedule> tpuSchedule;
   Statement body;
   SourceLocation location;
 };
@@ -291,6 +306,7 @@ struct ResourcePoolDeclaration {
   TypeReference resourceType;
   std::optional<std::int64_t> capacity;
   std::optional<std::int64_t> tileExtent;
+  std::vector<std::int64_t> tileShape;
   SourceLocation location;
 };
 
@@ -456,6 +472,7 @@ struct HandlerDeclaration {
 };
 
 struct Module {
+  std::vector<TypeAliasDeclaration> typeAliases;
   std::vector<ContextDeclaration> contexts;
   std::vector<ResourceDeclaration> resources;
   std::vector<ResourcePoolDeclaration> resourcePools;

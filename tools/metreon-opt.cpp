@@ -10,6 +10,10 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
+#if defined(METREON_ENABLE_MOSAIC_TPU) && METREON_ENABLE_MOSAIC_TPU
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#endif
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 
 int main(int argc, char **argv) {
@@ -19,6 +23,9 @@ int main(int argc, char **argv) {
   registry.insert<mlir::NVVM::NVVMDialect, mlir::ROCDL::ROCDLDialect, mlir::memref::MemRefDialect, mlir::cf::ControlFlowDialect>();
   registry.insert<mlir::affine::AffineDialect, mlir::arith::ArithDialect,
       mlir::func::FuncDialect, mlir::gpu::GPUDialect, mlir::scf::SCFDialect, mlir::ub::UBDialect>();
+#if defined(METREON_ENABLE_MOSAIC_TPU) && METREON_ENABLE_MOSAIC_TPU
+  registry.insert<mlir::vector::VectorDialect, mlir::math::MathDialect>();
+#endif
   return mlir::asMainReturnCode(
       mlir::MlirOptMain(argc, argv, "Metreon semantic MLIR inspector\n", registry));
 }

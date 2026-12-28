@@ -3,6 +3,7 @@
 
 #include "metreon/Basic/Diagnostic.h"
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -62,6 +63,13 @@ bool hasAwaitCapabilityEvidence(
         if (isSimpleTypeNamed(capability, "gpu_await")) {
           return true;
         }
+        if (capability.name.str() == "await_completion" &&
+            capability.arguments.size() == 1) {
+          const std::string arg = capability.arguments[0].str();
+          if (arg == "tpu::LocalDma" || arg == "tpu::RemoteDma") {
+            return true;
+          }
+        }
       }
     }
   }
@@ -71,6 +79,46 @@ bool hasAwaitCapabilityEvidence(
 } // namespace
 
 void validateContexts(const ast::Module &module) {
+  // Validate top-level `type` alias declarations (uniqueness & acyclicity).
+  std::unordered_map<std::string, const ast::TypeAliasDeclaration *> aliasesByName;
+  for (const ast::TypeAliasDeclaration &alias : module.typeAliases) {
+    const std::string aliasName = alias.name.str();
+    if (!aliasesByName.emplace(aliasName, &alias).second) {
+      throw DiagnosticError({"sema.duplicate_type_alias",
+                             "duplicate type alias `" + aliasName + "`",
+                             alias.location});
+    }
+    std::unordered_set<std::string> paramNames;
+    for (const ast::ContextParameter &param : alias.parameters) {
+      if (!paramNames.insert(param.name).second) {
+        throw DiagnosticError({"sema.duplicate_type_alias_parameter",
+                               "duplicate parameter `" + param.name +
+                                   "` in type alias `" + aliasName + "`",
+                               param.location});
+      }
+    }
+  }
+  for (const ast::TypeAliasDeclaration &alias : module.typeAliases) {
+    std::unordered_set<std::string> visiting;
+    std::function<void(const ast::TypeReference &, SourceLocation)> checkCycle =
+        [&](const ast::TypeReference &ref, SourceLocation loc) {
+          const std::string n = ref.name.str();
+          if (visiting.contains(n)) {
+            throw DiagnosticError({"sema.cyclic_type_alias",
+                                   "cyclic type alias involving `" + n + "`",
+                                   loc});
+          }
+          if (auto it = aliasesByName.find(n); it != aliasesByName.end()) {
+            visiting.insert(n);
+            checkCycle(it->second->target, it->second->location);
+            visiting.erase(n);
+          }
+          for (const auto &arg : ref.arguments) checkCycle(arg, loc);
+        };
+    visiting.insert(alias.name.str());
+    checkCycle(alias.target, alias.location);
+  }
+
   std::unordered_set<std::string> contextIdentifiers;
 
   for (const ast::ContextDeclaration &context : module.contexts) {
@@ -154,12 +202,16 @@ void validateResources(const ast::Module &module) {
     resourcesByName.emplace(resourceName, &resource);
     if (!resource.soaPolicy.empty() && resource.soaPolicy != "shared_pool" &&
         resource.soaPolicy != "global_pool" &&
-        resource.soaPolicy != "local_slot") {
+        resource.soaPolicy != "local_slot" &&
+        resource.soaPolicy != "tpu_hbm_pool" &&
+        resource.soaPolicy != "tpu_vmem_pool" &&
+        resource.soaPolicy != "tpu_smem_pool") {
       throw DiagnosticError({"sema.invalid_soa_policy",
                              "invalid resource SoA policy `" +
                                  resource.soaPolicy +
-                                 "`; expected `shared_pool`, `global_pool`, or "
-                                 "`local_slot`",
+                                 "`; expected `shared_pool`, `global_pool`, "
+                                 "`local_slot`, `tpu_hbm_pool`, "
+                                 "`tpu_vmem_pool`, or `tpu_smem_pool`",
                              resource.location});
     }
 
@@ -224,7 +276,8 @@ void validateResources(const ast::Module &module) {
     }
 
     const std::unordered_set<std::string> allowedAccumulatorScopes = {
-        "thread", "warp", "block", "device", "cluster", "host::pinned"};
+        "thread", "warp", "block", "device", "cluster", "host::pinned",
+        "tpu::mxu", "tpu::vreg", "tpu::vmem", "tpu::smem"};
     std::unordered_set<std::string> accumulatedStates;
     for (const ast::ResourceAccumulatorDeclaration &accumulator :
          resource.accumulators) {
@@ -374,12 +427,17 @@ void validateResources(const ast::Module &module) {
           transition.implKind != "async_copy_issue" &&
           transition.implKind != "async_copy_wait" &&
           transition.implKind != "repack" &&
-          transition.implKind != "accumulator_commit") {
+          transition.implKind != "accumulator_commit" &&
+          transition.implKind != "tpu_dma_issue" &&
+          transition.implKind != "tpu_dma_wait" &&
+          transition.implKind != "tpu_matmul" &&
+          transition.implKind != "tpu_semaphore") {
         throw DiagnosticError(
             {"sema.invalid_transition_impl",
              "invalid transition implementation kind `" + transition.implKind +
                  "`; expected `async_copy_issue`, `async_copy_wait`, "
-                 "`repack`, or `accumulator_commit`",
+                 "`repack`, `accumulator_commit`, `tpu_dma_issue`, "
+                 "`tpu_dma_wait`, `tpu_matmul`, or `tpu_semaphore`",
              transition.location});
       }
 
@@ -400,7 +458,8 @@ void validateResources(const ast::Module &module) {
                "await transition `" + transition.name + "` in `" +
                    resourceName +
                    "` requires `@cx: C` evidence for a `C: Context` "
-                   "parameter and `where C allows {gpu_await}`",
+                   "parameter and `where C allows {gpu_await}` or "
+                   "`where C allows {await_completion<tpu::LocalDma|tpu::RemoteDma>}`",
                transition.location});
         }
       }
@@ -470,6 +529,14 @@ void validateResources(const ast::Module &module) {
                              "resource pool `" + pool.name +
                                  "` tile_extent must be positive",
                              pool.location});
+    }
+    for (std::int64_t dim : pool.tileShape) {
+      if (dim <= 0) {
+        throw DiagnosticError({"sema.invalid_resource_pool_property",
+                               "resource pool `" + pool.name +
+                                   "` tile_shape dimensions must be positive",
+                               pool.location});
+      }
     }
   }
 }

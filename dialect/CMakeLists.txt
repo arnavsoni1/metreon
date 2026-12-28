@@ -38,6 +38,8 @@ set(LLVM_TARGET_DEFINITIONS MetreonHardwareProfiles.td)
 tablegen(LLVM MetreonHardwareProfiles.json -dump-json)
 set(LLVM_TARGET_DEFINITIONS MetreonGPUProfiles.td)
 tablegen(LLVM MetreonGPUProfiles.json -dump-json)
+set(LLVM_TARGET_DEFINITIONS MetreonTPUProfiles.td)
+tablegen(LLVM MetreonTPUProfiles.json -dump-json)
 set(LLVM_TARGET_DEFINITIONS Conversion/GraphIRToSeq.td)
 tablegen(LLVM GraphIRToSeq.json -dump-json)
 add_public_tablegen_target(MetreonHardwareSchemaGen)
@@ -58,4 +60,11 @@ if(BUILD_TESTING)
             -DDIALECT_DIR=${CMAKE_CURRENT_SOURCE_DIR}
             -DINPUT_DIR=${PROJECT_SOURCE_DIR}/tests/Inputs
             -P ${PROJECT_SOURCE_DIR}/tests/GPUProfileSchemaTests.cmake)
+    add_test(NAME metreon.dialect.tpu_schemas
+        COMMAND ${CMAKE_COMMAND}
+            -DSCHEMA_DIR=${CMAKE_CURRENT_BINARY_DIR}
+            -DTABLEGEN=${LLVM_TABLEGEN_EXE}
+            -DDIALECT_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+            -DINPUT_DIR=${PROJECT_SOURCE_DIR}/tests/Inputs
+            -P ${PROJECT_SOURCE_DIR}/tests/TPUProfileSchemaTests.cmake)
 endif()

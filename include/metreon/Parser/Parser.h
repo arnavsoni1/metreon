@@ -25,6 +25,7 @@ private:
   ast::PipelineSchedule parseSchedule();
   bool consumeWord(const std::string &word);
   lexer::Token expectWord(const std::string &word);
+  ast::TypeAliasDeclaration parseTypeAliasDeclaration();
   ast::ContextDeclaration parseContextDeclaration();
   ast::ResourceDeclaration parseResourceDeclaration();
   ast::ResourcePoolDeclaration parseResourcePoolDeclaration();
@@ -46,6 +47,7 @@ private:
   ast::Expression parseUnary();
   ast::Expression parsePrimary();
   ast::Expression parseNamedExpression(ast::QualifiedName name);
+  bool tryParseCallTypeArguments(std::vector<ast::TypeReference> &out);
   std::vector<ast::AllowsClause> parseAllowsClauses();
   void parseWhereClauses(std::vector<ast::AllowsClause> &allows,
                          std::vector<ast::OutlivesClause> &outlives);

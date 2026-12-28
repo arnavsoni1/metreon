@@ -18,16 +18,23 @@ def Metreon_SoAPolicyAttr : StringBasedAttr<And<[
   StrAttr.predicate,
   CPred<"::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"shared_pool\" || "
         "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"global_pool\" || "
-        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"local_slot\"">
-]>, "resource SoA layout policy ('shared_pool', 'global_pool' or 'local_slot')">;
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"local_slot\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"tpu_hbm_pool\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"tpu_vmem_pool\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"tpu_smem_pool\"">
+]>, "resource SoA layout policy ('shared_pool', 'global_pool', 'local_slot', 'tpu_hbm_pool', 'tpu_vmem_pool' or 'tpu_smem_pool')">;
 
 def Metreon_AccumulatorScopeAttr : StringBasedAttr<And<[
   StrAttr.predicate,
   CPred<"::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"warp\" || "
         "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"block\" || "
         "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"cluster\" || "
-        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"device\"">
-]>, "accumulator reduction scope ('warp', 'block', 'cluster' or 'device')">;
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"device\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"tpu::mxu\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"tpu::vreg\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"tpu::vmem\" || "
+        "::llvm::cast<::mlir::StringAttr>($_self).getValue() == \"tpu::smem\"">
+]>, "accumulator reduction scope ('warp', 'block', 'cluster', 'device', 'tpu::mxu', 'tpu::vreg', 'tpu::vmem' or 'tpu::smem')">;
 
 def Metreon_AccumulatorOpAttr : StringBasedAttr<And<[
   StrAttr.predicate,
@@ -294,7 +301,9 @@ def Metreon_ResourcePoolOp : Metreon_Op<"resource_pool", [
     SymbolRefAttr:$resource,
     OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$capacity,
     ConfinedAttr<I64Attr, [IntNonNegative]>:$address_space,
-    OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$tile_extent
+    OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$tile_extent,
+    OptionalAttr<StrAttr>:$memory_space,
+    OptionalAttr<DenseI64ArrayAttr>:$tile_shape
   );
   let hasVerifier = 1;
 }

@@ -108,7 +108,14 @@ class GPULowering {
       kernels.insert(graph.name());
       select(graph);
     }
-    if (selected.empty()) fail("GPU emission requires a GPU kernel or GPU-context procedure");
+    if (selected.empty()) {
+      for (const auto &graph : source.procedureGraphs()) {
+        if (graph.attributes().at("execution_domain") == "Tpu") {
+          fail("GPU lowering cannot consume a Tpu execution context");
+        }
+      }
+      fail("GPU emission requires a GPU kernel or GPU-context procedure");
+    }
     for (std::size_t index = 0; index < selected.size(); ++index) {
       const auto &graph = *selected[index];
       current = graph.location();

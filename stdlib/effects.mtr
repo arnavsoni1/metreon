@@ -203,3 +203,75 @@ handler DirectGpuChannel(@cx: Context; buf: gpu::span<f32>, idx: index)
         resume(gpu::load(@cx; buf, idx));
     }
 }
+
+// ============================================================================
+// TPU-1: Mosaic TPU Scratchpad, DMA, TileTransfer & TensorMath Stdlib Handlers
+// ============================================================================
+
+effect TpuDma (@exec: Lifetime) {
+    op enqueue<T>(src: view(@exec) tpu::hbm_span<T>, dst: mut_view(@exec) tpu::vmem_span<T>) -> void;
+    op wait() -> void;
+}
+
+handler TpuVmemArena(@cx: Context, @mem: Lifetime)
+    handles Alloc<tpu::vmem>(@mem)
+    requires @cx allows {tpu_vmem}
+{
+    op alloc<T>(count: index) {
+        own(@mem) tpu::vmem_tile<f32> tile = tpu::alloc_vmem(@cx, @mem; count);
+        resume(tile);
+    }
+}
+
+handler TpuSmemArena(@cx: Context, @mem: Lifetime)
+    handles Alloc<tpu::smem>(@mem)
+    requires @cx allows {tpu_smem}
+{
+    op alloc<T>(count: index) {
+        own(@mem) tpu::smem_tile<f32> tile = tpu::alloc_smem(@cx, @mem; count);
+        resume(tile);
+    }
+}
+
+handler TpuDmaStream(@cx: Context, @exec: Lifetime)
+    handles TpuDma(@exec)
+    requires @cx allows {await_completion<tpu::LocalDma>}
+{
+    op enqueue<T>(src: view(@exec) tpu::hbm_span<T>, dst: mut_view(@exec) tpu::vmem_span<T>) {
+        resume();
+    }
+    op wait() {
+        resume();
+    }
+}
+
+handler MosaicTpuTileTransfer(@cx: Context; src: tpu::vmem_span<f32>, dst: tpu::vmem_span<f32>)
+    handles TileTransfer
+    requires @cx allows {tpu_vmem}
+{
+    op load(idx: index) {
+        resume(tpu::vmem_load(@cx; src, idx));
+    }
+    op store(idx: index, val: f32) {
+        tpu::vmem_store(@cx; dst, idx, val);
+        resume();
+    }
+}
+
+handler MosaicTpuTensorMath()
+    handles TensorMath
+{
+    op fma(a: f32, b: f32, c: f32) {
+        resume(a * b + c);
+    }
+    op silu(x: f32) {
+        f32 denom = 1.0 + x * x;
+        f32 sig = 0.5 + 0.5 * x / denom;
+        resume(x * sig);
+    }
+    op swiglu(gate: f32, up: f32) {
+        f32 denom = 1.0 + gate * gate;
+        f32 sig = 0.5 + 0.5 * gate / denom;
+        resume(gate * sig * up);
+    }
+}

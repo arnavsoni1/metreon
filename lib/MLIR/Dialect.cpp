@@ -411,6 +411,22 @@ LogicalResult ResourcePoolOp::verify() {
   const int64_t space = getAddressSpace();
   if (space != 0 && space != 1 && space != 3 && space != 5)
     return emitOpError("address_space must be 0 (host), 1 (global), 3 (shared), or 5 (private)");
+  if (auto memSpace = getMemorySpace()) {
+    const StringRef sp = *memSpace;
+    if (sp != "host" && sp != "gpu::global" && sp != "gpu::shared" &&
+        sp != "gpu::private" && sp != "tpu::hbm" && sp != "tpu::vmem" &&
+        sp != "tpu::smem" && sp != "tpu::semaphore_mem") {
+      return emitOpError("unsupported named memory_space `") << sp << "`";
+    }
+  }
+  if (auto shape = getTileShape()) {
+    if (shape->empty())
+      return emitOpError("tile_shape must contain at least one positive dimension");
+    for (int64_t dim : *shape) {
+      if (dim <= 0)
+        return emitOpError("tile_shape dimensions must be positive");
+    }
+  }
   return success();
 }
 LogicalResult ResourcePoolOp::verifySymbolUses(SymbolTableCollection &tables) {
