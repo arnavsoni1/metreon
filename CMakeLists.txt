@@ -165,6 +165,7 @@ add_library(metreon_frontend
     lib/Sema/StdlibEffects.cpp
     lib/Verification/GPUProfile.cpp
     lib/Verification/TPUProfile.cpp
+    lib/Verification/TPUVerification.cpp
     lib/Verification/GPUOwnershipAndLoans.cpp
     lib/Verification/GPUMemoryAccessProtocol.cpp
     lib/Verification/Behavioral.cpp
@@ -230,7 +231,8 @@ if(METREON_ENABLE_MLIR)
     add_library(metreon_drop_elaboration
         lib/MLIR/DropElaboration.cpp
         lib/MLIR/StaticArenaPlanner.cpp
-        lib/MLIR/MemorySafetyWitness.cpp)
+        lib/MLIR/MemorySafetyWitness.cpp
+        lib/MLIR/TPUVerification.cpp)
     target_link_libraries(metreon_drop_elaboration PUBLIC metreon_mlir_import
         MLIRFuncDialect MLIRArithDialect MLIRControlFlowDialect MLIRMemRefDialect MLIRPass)
     metreon_enable_warnings(metreon_drop_elaboration)
@@ -241,12 +243,24 @@ if(METREON_ENABLE_MLIR)
     metreon_enable_warnings(metreon_aot)
     add_dependencies(metreon_mlir metreon_aot)
     if(METREON_ENABLE_MOSAIC_TPU)
+        metreon_enable_warnings(metreon_mosaic_tpu_dialect)
         add_library(metreon_mosaic_tpu_support lib/MLIR/MosaicTPUSupport.cpp)
-        target_link_libraries(metreon_mosaic_tpu_support PUBLIC metreon_mlir_import
+        target_link_libraries(metreon_mosaic_tpu_support PUBLIC
+            metreon_mlir_import metreon_mosaic_tpu_dialect
             MLIRFuncDialect MLIRSCFDialect MLIRArithDialect MLIRMathDialect
             MLIRMemRefDialect MLIRVectorDialect)
         metreon_enable_warnings(metreon_mosaic_tpu_support)
         add_dependencies(metreon_mlir metreon_mosaic_tpu_support)
+
+        add_library(metreon_mosaic_tpu_lowering
+            lib/MLIR/ResourceToTPUMemRef.cpp
+            lib/MLIR/MetreonToMosaicTPU.cpp
+            lib/MLIR/TPUPipelineLowering.cpp)
+        target_link_libraries(metreon_mosaic_tpu_lowering PUBLIC
+            metreon_mosaic_tpu_support metreon_drop_elaboration
+            MLIRControlFlowDialect MLIRControlFlowToSCF MLIRPass MLIRTransforms)
+        metreon_enable_warnings(metreon_mosaic_tpu_lowering)
+        add_dependencies(metreon_mlir metreon_mosaic_tpu_lowering)
     endif()
     # Tools and import library used by the compiler's link step. metreonc itself
     # has no CUDA/HIP dependency and never initializes a GPU.
@@ -267,12 +281,16 @@ target_link_libraries(metreonc PRIVATE metreon_frontend)
 if(METREON_ENABLE_MLIR)
     target_link_libraries(metreonc PRIVATE metreon_mlir_import metreon_host_lowering metreon_gpu_lowering metreon_device_execution metreon_aot)
     target_compile_definitions(metreonc PRIVATE METREON_ENABLE_MLIR=1)
+    if(METREON_ENABLE_MOSAIC_TPU)
+        target_link_libraries(metreonc PRIVATE metreon_mosaic_tpu_lowering)
+        target_compile_definitions(metreonc PRIVATE METREON_ENABLE_MOSAIC_TPU=1)
+    endif()
     add_executable(metreon-opt tools/metreon-opt.cpp)
     target_link_libraries(metreon-opt PRIVATE metreon_dialect MLIROptLib MLIRLLVMDialect
         MLIRGPUDialect MLIRAffineDialect MLIRSCFDialect MLIRFuncDialect MLIRArithDialect MLIRUBDialect
         MLIRMemRefDialect MLIRControlFlowDialect MLIRNVVMDialect MLIRROCDLDialect)
     if(METREON_ENABLE_MOSAIC_TPU)
-        target_link_libraries(metreon-opt PRIVATE MLIRVectorDialect MLIRMathDialect)
+        target_link_libraries(metreon-opt PRIVATE metreon_mosaic_tpu_lowering MLIRVectorDialect MLIRMathDialect)
         target_compile_definitions(metreon-opt PRIVATE METREON_ENABLE_MOSAIC_TPU=1)
     endif()
     metreon_enable_warnings(metreon-opt)
@@ -477,8 +495,40 @@ if(BUILD_TESTING)
         metreon_enable_warnings(metreon_tpu_target_separation_tests)
         add_test(NAME metreon.tpu.target_separation COMMAND metreon_tpu_target_separation_tests)
 
+        find_program(METREON_FILECHECK NAMES FileCheck-${LLVM_VERSION_MAJOR} FileCheck
+            HINTS "${LLVM_TOOLS_BINARY_DIR}" /usr/bin)
+        if(METREON_ENABLE_MOSAIC_TPU)
+            add_executable(metreon_mosaic_tpu_lowering_tests tests/MosaicTPULoweringTests.cpp)
+            target_link_libraries(metreon_mosaic_tpu_lowering_tests PRIVATE
+                metreon_mosaic_tpu_lowering MLIRParser)
+            metreon_enable_warnings(metreon_mosaic_tpu_lowering_tests)
+            add_test(NAME metreon.tpu.mosaic_lowering COMMAND metreon_mosaic_tpu_lowering_tests)
+
+            add_executable(metreon_mosaic_tpu_pipeline_tests tests/MosaicTPUPipelineTests.cpp)
+            target_link_libraries(metreon_mosaic_tpu_pipeline_tests PRIVATE
+                metreon_mosaic_tpu_lowering MLIRParser MLIRPass)
+            metreon_enable_warnings(metreon_mosaic_tpu_pipeline_tests)
+            add_test(NAME metreon.tpu.mosaic_pipeline COMMAND metreon_mosaic_tpu_pipeline_tests
+                ${CMAKE_CURRENT_SOURCE_DIR}/examples/tpu_double_buffer_gemm.mtr
+                $<TARGET_FILE:metreon-opt>)
+        endif()
+
         set(metreon_mlir_cli_options -DMLIR_ENABLED=ON -DINSPECTOR=$<TARGET_FILE:metreon-opt>)
     endif()
+    set(metreon_mosaic_cli_options -DMOSAIC_TPU_ENABLED=OFF)
+    if(METREON_ENABLE_MLIR AND METREON_ENABLE_MOSAIC_TPU)
+        set(metreon_mosaic_cli_options
+            -DMOSAIC_TPU_ENABLED=ON
+            -DINSPECTOR=$<TARGET_FILE:metreon-opt>
+            -DFILECHECK=${METREON_FILECHECK})
+    endif()
+    add_test(NAME metreon.tpu.mosaic_cli COMMAND ${CMAKE_COMMAND}
+        -DCOMPILER=$<TARGET_FILE:metreonc>
+        -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/examples/tpu_double_buffer_gemm.mtr
+        -DCHECK_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tests/Inputs/TPUDoubleBufferGemm.filecheck
+        "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cli-tests/mosaic tpu"
+        ${metreon_mosaic_cli_options}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/MosaicTPUCliTests.cmake)
     add_test(NAME metreon.mlir.cli COMMAND ${CMAKE_COMMAND}
         -DCOMPILER=$<TARGET_FILE:metreonc>
         -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/examples/procedures.mtr
@@ -540,6 +590,17 @@ if(BUILD_TESTING)
     endif()
     metreon_enable_warnings(metreon_tpu_graphir_tests)
     add_test(NAME metreon.tpu.graphir COMMAND metreon_tpu_graphir_tests)
+
+    add_executable(metreon_tpu_verification_tests tests/TPUVerificationTests.cpp)
+    if(METREON_ENABLE_MLIR)
+        target_link_libraries(metreon_tpu_verification_tests PRIVATE metreon_drop_elaboration MLIRParser)
+        target_compile_definitions(metreon_tpu_verification_tests PRIVATE METREON_ENABLE_MLIR=1)
+    else()
+        target_link_libraries(metreon_tpu_verification_tests PRIVATE metreon_frontend)
+        target_compile_definitions(metreon_tpu_verification_tests PRIVATE METREON_ENABLE_MLIR=0)
+    endif()
+    metreon_enable_warnings(metreon_tpu_verification_tests)
+    add_test(NAME metreon.tpu.verification COMMAND metreon_tpu_verification_tests)
 
     add_executable(metreon_gpu_behavioral_bridge_tests
         tests/GPUBehavioralBridgeTests.cpp)

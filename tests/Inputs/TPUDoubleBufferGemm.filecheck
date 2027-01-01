@@ -1,0 +1,49 @@
+// CHECK: #map = affine_map<(d0) -> (d0, 0, 0)>
+// CHECK: #map1 = affine_map<(d0) -> (0, 0)>
+// CHECK: module attributes {tpu.schema_version = "mosaic_tpu_v1", tpu.target = "tpu-v5e"}
+// CHECK-LABEL: func.func @DoubleBufferedGemm_worker(
+// CHECK-SAME: memref<4x128x128xbf16, #tpu.memory_space<hbm>>
+// CHECK-SAME: memref<4x128x128xbf16, #tpu.memory_space<hbm>>
+// CHECK-SAME: memref<128x128xf32, #tpu.memory_space<hbm>>
+// CHECK-SAME: tpu.core_type = #tpu.core_type<tc>
+// CHECK-SAME: tpu.dimension_semantics = [#tpu.dimension_semantics<parallel>]
+// CHECK-SAME: tpu.double_buffer_capacity = 2 : i64
+// CHECK-SAME: tpu.iteration_bounds = array<i64: 1>
+// CHECK-SAME: tpu.window_params = [
+// CHECK-SAME: transform_indices = #map, window_bounds = array<i64: 1, 128, 128>
+// CHECK-SAME: transform_indices = #map1, window_bounds = array<i64: 128, 128>
+// CHECK: memref.alloca() : memref<2x128x128xbf16, #tpu.memory_space<vmem>>
+// CHECK: tpu.sem_alloc : memref<2x!tpu.dma_semaphore, #tpu.memory_space<semaphore_mem>>
+// CHECK: memref.alloca() : memref<2x128x128xbf16, #tpu.memory_space<vmem>>
+// CHECK: tpu.sem_alloc : memref<2x!tpu.dma_semaphore, #tpu.memory_space<semaphore_mem>>
+// CHECK: memref.alloca() : memref<128x128xf32, #tpu.memory_space<vmem>>
+// CHECK: tpu.sem_alloc : memref<1x!tpu.dma_semaphore, #tpu.memory_space<semaphore_mem>>
+// CHECK: tpu.sem_alloc : memref<1x!tpu.semaphore, #tpu.memory_space<semaphore_mem>>
+// CHECK: tpu.sem_signal
+// CHECK: tpu.sem_wait
+// CHECK: tpu.enqueue_dma
+// CHECK: tpu.enqueue_dma
+// CHECK: scf.for
+// CHECK: arith.andi
+// CHECK: arith.xori
+// CHECK: scf.if
+// CHECK: tpu.sem_wait
+// CHECK: tpu.enqueue_dma
+// CHECK: tpu.enqueue_dma
+// CHECK: tpu.wait_dma
+// CHECK: tpu.vector_load
+// CHECK: tpu.wait_dma
+// CHECK: tpu.vector_load
+// CHECK: tpu.matmul
+// CHECK-SAME: #tpu.dot_dimension_numbers<lhs_contracting_dims = [1], rhs_contracting_dims = [0], lhs_batch_dims = [], rhs_batch_dims = [], output_dim_order = [0, 0, 1, 1]>
+// CHECK: tpu.sem_signal
+// CHECK: scf.yield
+// CHECK: tpu.vector_store
+// CHECK: tpu.enqueue_dma
+// CHECK: tpu.wait_dma
+// CHECK: tpu.sem_wait
+// CHECK: return
+// CHECK-NOT: cf.br
+// CHECK-NOT: cf.cond_br
+// CHECK-NOT: gpu.
+// CHECK-NOT: metreon.

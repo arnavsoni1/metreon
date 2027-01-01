@@ -31,6 +31,10 @@ target_include_directories(metreon_dialect SYSTEM PUBLIC
 target_link_libraries(metreon_dialect PUBLIC MLIRIR MLIRSideEffectInterfaces)
 add_dependencies(metreon_mlir metreon_dialect)
 
+if(METREON_ENABLE_MOSAIC_TPU)
+    add_subdirectory(MosaicTPU)
+endif()
+
 # Standalone architecture manifests; no CIRCT library or conversion is linked.
 find_program(LLVM_TABLEGEN_EXE NAMES llvm-tblgen
     HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)

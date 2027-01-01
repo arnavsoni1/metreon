@@ -1,0 +1,98 @@
+context Tpu::TensorCore grants {
+    dma_copy<tpu::hbm, tpu::vmem>,
+    dma_copy<tpu::vmem, tpu::hbm>,
+    await_completion<tpu::LocalDma>,
+    tensor_compute<bf16>,
+    vector_compute<f32>,
+    semaphore_signal<tpu::core>,
+    tpu_vmem,
+    vmem_budget<16777216>
+} tc;
+
+context Tpu::Loop tloop;
+
+protocol TileStream roles producer, consumer {
+    state Open {
+        producer -> consumer: tile(k_idx: index) => Open;
+        producer -> consumer: stop => End;
+    }
+    state End final;
+}
+
+protocol CreditStream roles consumer, producer {
+    state Open {
+        consumer -> producer: credit => Open;
+    }
+}
+
+pipeline DoubleBufferedGemm(
+    input lhs: tpu::hbm_span<bf16, 4, 128, 128>,
+    input rhs: tpu::hbm_span<bf16, 4, 128, 128>,
+    output out: tpu::hbm_span<f32, 128, 128>
+) {
+    edge tile_q: channel<TileStream> {
+        initial Open;
+        capacity 2;
+        storage tpu::vmem;
+        scope tpu::core;
+        delivery uniform<Block>;
+        backpressure cooperative;
+    }
+
+    edge credit_q: channel<CreditStream> {
+        initial Open;
+        capacity 2;
+        seeded_items 2;
+        storage tpu::vmem;
+        scope tpu::core;
+        delivery uniform<Block>;
+        backpressure cooperative;
+    }
+
+    stage dma_prefetch(
+        @cx: tc;
+        lhs_hbm: tpu::hbm_span<bf16, 4, 128, 128>,
+        rhs_hbm: tpu::hbm_span<bf16, 4, 128, 128>,
+        credits: CreditStream::producer<Open>,
+        tiles: TileStream::producer<Open>
+    ) -> void !{dma_copy<tpu::hbm, tpu::vmem>, tpu_vmem} {
+        for<@cx: tloop> (index k) in 0..4 {
+            channel::recv::credit(credits);
+            channel::send::tile(tiles, k);
+        }
+        channel::send::stop(tiles);
+        return;
+    }
+
+    stage mxu_compute(
+        @cx: tc;
+        tiles: TileStream::consumer<Open>,
+        credits: CreditStream::consumer<Open>,
+        out_hbm: tpu::hbm_span<f32, 128, 128>
+    ) -> void !{await_completion<tpu::LocalDma>, dma_copy<tpu::vmem, tpu::hbm>,
+                tensor_compute<bf16>, vector_compute<f32>, tpu_vmem} {
+        for<@cx: tloop> (index k) in 0..4 {
+            index tile_k = channel::recv::tile(tiles);
+            channel::send::credit(credits);
+        }
+        channel::recv::stop(tiles);
+        return;
+    }
+
+    topology {
+        lhs                 => dma_prefetch.lhs_hbm;
+        rhs                 => dma_prefetch.rhs_hbm;
+        dma_prefetch.tiles  =>[tile_q] mxu_compute.tiles;
+        mxu_compute.credits =>[credit_q] dma_prefetch.credits;
+        mxu_compute.out_hbm => out;
+    }
+
+    schedule tpu_v5e {
+        kernel worker = fuse(dma_prefetch, mxu_compute) {
+            blocks 1;
+            residency persistent;
+        }
+        place dma_prefetch on worker.core[0];
+        place mxu_compute on worker.core[1];
+    }
+}

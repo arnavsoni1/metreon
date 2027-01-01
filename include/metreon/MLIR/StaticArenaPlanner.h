@@ -53,6 +53,8 @@ std::unique_ptr<mlir::Pass> createMetreonStaticArenaPlannerPass();
 mlir::LogicalResult verifyStaticSlabDisjointness(
     mlir::ModuleOp module,
     std::optional<int64_t> maxGpuSlabBytes = std::nullopt,
-    std::optional<int64_t> maxHostSlabBytes = std::nullopt);
+    std::optional<int64_t> maxHostSlabBytes = std::nullopt,
+    std::optional<int64_t> maxTpuVmemBytes = std::nullopt,
+    std::optional<int64_t> maxTpuSmemBytes = std::nullopt);
 
 } // namespace metreon

@@ -156,7 +156,10 @@ void validatePipeline(const ast::Module &module, const ast::PipelineDeclaration 
     validateValueType(module, state.type);
     const auto props = properties(state.properties, {"lifetime", "placement", "initial"});
     if (props.contains("lifetime")) choice(*props.at("lifetime"), {"pipeline", "stage"});
-    if (props.contains("placement")) choice(*props.at("placement"), {"host::pinned", "gpu::global", "gpu::shared", "gpu::register"});
+    if (props.contains("placement"))
+      choice(*props.at("placement"),
+             {"host::pinned", "gpu::global", "gpu::shared", "gpu::register",
+              "tpu::hbm", "tpu::vmem", "tpu::smem"});
     const auto &initial = required(props, "initial", state.location);
     const auto *literal = std::get_if<ast::LiteralInitializer>(&initial.value);
     if (!literal) fail("invalid_state_initializer", "state initial value must be a literal", initial.location);
@@ -169,7 +172,7 @@ void validatePipeline(const ast::Module &module, const ast::PipelineDeclaration 
     add(name, stage.location);
     stages.emplace(name, &stage);
     for (const auto &parameter : stage.parameters) {
-      if (!parameter.isContextEvidence) {
+      if (!parameter.isContextEvidence && !parameter.isLifetimeEvidence) {
         validateValueType(module, parameter.type);
         endpoints.emplace(name + "." + parameter.name, Endpoint{&parameter.type, Endpoint::Kind::Port});
       }
@@ -209,8 +212,14 @@ void validatePipeline(const ast::Module &module, const ast::PipelineDeclaration 
              props.at("seeded_items")->location);
       (void)integer(*lit, false, "invalid_seeded_items");
     }
-    if (props.contains("storage")) choice(*props.at("storage"), {"gpu::shared", "gpu::global", "host::pinned"});
-    if (props.contains("scope")) choice(*props.at("scope"), {"thread", "warp", "block", "cluster", "device"});
+    if (props.contains("storage"))
+      choice(*props.at("storage"),
+             {"gpu::shared", "gpu::global", "host::pinned", "tpu::hbm",
+              "tpu::vmem", "tpu::smem"});
+    if (props.contains("scope"))
+      choice(*props.at("scope"),
+             {"thread", "warp", "block", "cluster", "device", "tpu::core",
+              "tpu::chip"});
     if (props.contains("backpressure")) choice(*props.at("backpressure"), {"cooperative", "blocking"});
     if (props.contains("publication")) {
       choice(*props.at("publication"),
@@ -315,15 +324,22 @@ void validatePipeline(const ast::Module &module, const ast::PipelineDeclaration 
         fail("stage_not_fused", "placed stage is not fused into this worker", placement.location);
       if (!placements.insert(placement.stage.name).second)
         fail("duplicate_stage_placement", "stage is placed more than once", placement.location);
-      if (placement.unit != "warp" && placement.unit != "warps")
-        fail("invalid_placement", "placement unit must be warp or warps", placement.location);
+      const bool isRangeUnit =
+          (placement.unit == "warps" || placement.unit == "cores");
+      const bool isSingleUnit =
+          (placement.unit == "warp" || placement.unit == "core" ||
+           placement.unit == "slot");
+      if (!isSingleUnit && !isRangeUnit)
+        fail("invalid_placement",
+             "placement unit must be warp, warps, core, cores, or slot",
+             placement.location);
       const auto first = integer(placement.first, false, "invalid_placement");
       if (placement.last) {
         const auto last = integer(*placement.last, false, "invalid_placement");
-        if (placement.unit != "warps" || last < first)
-          fail("invalid_placement", "invalid warp range", placement.location);
-      } else if (placement.unit == "warps") {
-        fail("invalid_placement", "warps requires a range", placement.location);
+        if (!isRangeUnit || last < first)
+          fail("invalid_placement", "invalid placement index range", placement.location);
+      } else if (isRangeUnit) {
+        fail("invalid_placement", placement.unit + " requires a range", placement.location);
       }
     }
   }

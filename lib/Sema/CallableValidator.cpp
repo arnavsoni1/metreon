@@ -2351,6 +2351,35 @@ ast::ValueType Validator::tpuBuiltin(const ast::Expression &expr) {
     return srcTy;
   }
 
+  // 8b. VPU Unary Math: tpu::exp, tpu::rsqrt, tpu::tanh
+  if (name == "tpu::exp" || name == "tpu::rsqrt" || name == "tpu::tanh") {
+    if (expr.arguments.size() != 2) {
+      fail("call_arity", "`" + name + "` requires `(@cx; value)`", expr.location);
+    }
+    const auto srcTy = expandValueTypeAliases(module_, expression(expr.arguments[1]));
+    std::string elemDtype = "f32";
+    if (!expr.typeArguments.empty()) {
+      elemDtype = expr.typeArguments.front().str();
+    } else if (!srcTy.reference.arguments.empty()) {
+      elemDtype = srcTy.reference.arguments.front().str();
+    } else if (isFloating(srcTy.reference.str())) {
+      elemDtype = srcTy.reference.str();
+    }
+    const ast::TypeReference grant =
+        makeScopedGrant("vector_compute", {{elemDtype}});
+    requireCapabilities({grant}, context_, expr.location);
+    requireEffects({grant}, expr.location);
+    auto &info = analysis_.expressions[&expr];
+    info.context = context_;
+    info.calleeKind = "tpu_builtin";
+    info.calleeName = name;
+    info.effects = {grant};
+    info.tpuDtype = elemDtype;
+    info.tpuOpKind = "vector_math";
+    info.tileShape = formatTileShapeFromArgs(srcTy.reference.arguments);
+    return srcTy;
+  }
+
   // 9. Core / Chip Semaphores: tpu::sem_signal(@cx; sem, val) & tpu::sem_wait(@cx; sem, val)
   if (name == "tpu::sem_signal" || name == "tpu::sem_wait") {
     if (expr.arguments.size() != 3)
@@ -2469,14 +2498,27 @@ ast::ValueType Validator::channelBuiltin(const ast::Expression &expr) {
          "GPU channel intrinsics support at most one payload field",
          expr.location);
 
+  const bool isTpuStage =
+      context_ && context_->name.str().starts_with("Tpu::");
+  auto isExecutableChannelPayload = [&](const ast::ValueType &payloadTy) {
+    const std::string s = payloadTy.str();
+    if (s == "f32") return true;
+    if (isTpuStage) {
+      const std::string base = payloadTy.reference.name.str();
+      return base == "index" || base == "i32" || base == "bf16" ||
+             base == "f16" || base == "f32" || base.starts_with("tpu::");
+    }
+    return false;
+  };
   ast::ValueType result = simpleType("void", expr.location);
   if (isSend) {
     if (expr.arguments.size() != 1 + matchedMsg->payload.size())
       fail("call_arity", "wrong argument count for `" + name + "`", expr.location);
     if (matchedMsg->payload.size() == 1) {
-      if (contextOnly_ && matchedMsg->payload[0].type.str() != "f32")
+      if (contextOnly_ && !isExecutableChannelPayload(matchedMsg->payload[0].type))
         fail("channel_payload_type",
-             "executable GPU channel payloads must have type `f32`",
+             "executable channel payload type `" +
+                 matchedMsg->payload[0].type.str() + "` is unsupported for this target",
              expr.arguments[1].location);
       match(expr.arguments[1], expression(expr.arguments[1]),
             matchedMsg->payload[0].type);
@@ -2485,9 +2527,10 @@ ast::ValueType Validator::channelBuiltin(const ast::Expression &expr) {
     if (expr.arguments.size() != 1)
       fail("call_arity", "wrong argument count for `" + name + "`", expr.location);
     if (matchedMsg->payload.size() == 1) {
-      if (contextOnly_ && matchedMsg->payload[0].type.str() != "f32")
+      if (contextOnly_ && !isExecutableChannelPayload(matchedMsg->payload[0].type))
         fail("channel_payload_type",
-             "executable GPU channel payloads must have type `f32`",
+             "executable channel payload type `" +
+                 matchedMsg->payload[0].type.str() + "` is unsupported for this target",
              expr.location);
       result = matchedMsg->payload[0].type;
     }
@@ -2574,11 +2617,20 @@ ast::ValueType Validator::resourceBuiltin(const ast::Expression &expr) {
       const auto &argExpr = expr.arguments[3 + i];
       const ast::ValueType actual = expression(argExpr);
       const std::string fBase = field.type.reference.name.str();
-      if (fBase == "buffer" || fBase == "Buffer") {
-        // Abstract tile/buffer fields accept an `f32` fill constant or a span.
+      const bool isTileOrBuf =
+          fBase == "buffer" || fBase == "Buffer" ||
+          fBase == "tpu::vmem_tile" || fBase == "tpu::vmem_span" ||
+          fBase == "tpu::hbm_span" || fBase == "tpu::hbm_buffer" ||
+          fBase == "tpu::smem_tile" || fBase == "tpu::smem_span";
+      if (isTileOrBuf) {
+        // Abstract tile/buffer fields accept a scalar fill constant or a span.
         const std::string aBase = actual.reference.name.str();
-        if (aBase != "f32" && aBase != "gpu::span" && aBase != "host::span" &&
-            aBase != "gpu::shared_span") {
+        if (aBase != "f32" && aBase != "bf16" && aBase != "f16" &&
+            aBase != "i32" && aBase != "i8" && aBase != "gpu::span" &&
+            aBase != "host::span" && aBase != "gpu::shared_span" &&
+            aBase != "tpu::vmem_tile" && aBase != "tpu::vmem_span" &&
+            aBase != "tpu::hbm_span" && aBase != "tpu::hbm_buffer" &&
+            aBase != "tpu::smem_tile" && aBase != "tpu::smem_span") {
           match(argExpr, actual, simpleType("f32", argExpr.location));
         }
       } else {
@@ -2659,6 +2711,14 @@ ast::ValueType Validator::resourceBuiltin(const ast::Expression &expr) {
     const std::string fBase = matchedField->type.reference.name.str();
     if (fBase == "buffer" || fBase == "Buffer") {
       result = simpleType("f32", expr.location);
+    } else if (fBase == "tpu::vmem_tile" || fBase == "tpu::vmem_span" ||
+               fBase == "tpu::hbm_span" || fBase == "tpu::hbm_buffer" ||
+               fBase == "tpu::smem_tile" || fBase == "tpu::smem_span") {
+      const std::string elem =
+          matchedField->type.reference.arguments.empty()
+              ? "f32"
+              : matchedField->type.reference.arguments.front().str();
+      result = simpleType(elem, expr.location);
     }
     auto &info = analysis_.expressions[&expr];
     info.context = context_;
@@ -2695,6 +2755,14 @@ ast::ValueType Validator::resourceBuiltin(const ast::Expression &expr) {
     const std::string fBase = matchedField->type.reference.name.str();
     if (fBase == "buffer" || fBase == "Buffer") {
       expectedVal = simpleType("f32", expr.arguments[2].location);
+    } else if (fBase == "tpu::vmem_tile" || fBase == "tpu::vmem_span" ||
+               fBase == "tpu::hbm_span" || fBase == "tpu::hbm_buffer" ||
+               fBase == "tpu::smem_tile" || fBase == "tpu::smem_span") {
+      const std::string elem =
+          matchedField->type.reference.arguments.empty()
+              ? "f32"
+              : matchedField->type.reference.arguments.front().str();
+      expectedVal = simpleType(elem, expr.arguments[2].location);
     }
     match(expr.arguments[2], expression(expr.arguments[2]), expectedVal);
     if (expr.arguments.size() == 4) {

@@ -897,7 +897,8 @@ class Importer {
         }
         if (op.kind == graphir::CallableOperationKind::Call) {
           const auto calleeKind = required(op.attributes, "callee_kind");
-          if (calleeKind != "gpu_builtin" && calleeKind != "host_builtin") {
+          if (calleeKind != "gpu_builtin" && calleeKind != "host_builtin" &&
+              calleeKind != "tpu_builtin") {
             SmallVector<Type> expectedInputs, expectedResults;
             if (calleeKind != "transition") {
             const auto &target = *callables.at(op.name);

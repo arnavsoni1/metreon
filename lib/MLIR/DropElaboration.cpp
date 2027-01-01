@@ -45,7 +45,7 @@ OwnState joinOwnState(OwnState a, OwnState b) {
 
 struct AllocDescriptor {
   int64_t allocId = -1;
-  std::string space; // "gpu" or "host"
+  std::string space; // "gpu", "host", "tpu::vmem", "tpu::smem", or "tpu::hbm"
   std::string lifetime;
   int64_t scopeId = 0; // 0 = function-level scope
   Value handle;        // SSA memref value representing the owned allocation
@@ -53,6 +53,35 @@ struct AllocDescriptor {
   Location loc;
   SymbolRefAttr context;
 };
+
+bool loanMatchesRelease(StringRef loanKey, StringRef releaseKey) {
+  if (releaseKey.empty()) return true;
+  if (loanKey == releaseKey) return true;
+  if (loanKey.size() > releaseKey.size() + 2 &&
+      loanKey.starts_with(releaseKey) &&
+      loanKey.substr(releaseKey.size(), 2) == "::") {
+    return true;
+  }
+  return false;
+}
+
+void eraseMatchingLoans(std::set<std::string> &loans, StringRef releaseKey) {
+  if (releaseKey.empty()) {
+    loans.clear();
+    return;
+  }
+  for (auto it = loans.begin(); it != loans.end();) {
+    if (loanMatchesRelease(*it, releaseKey)) it = loans.erase(it);
+    else ++it;
+  }
+}
+
+bool hasMatchingLoan(const std::set<std::string> &loans, StringRef scopeLife) {
+  for (const auto &k : loans) {
+    if (loanMatchesRelease(k, scopeLife)) return true;
+  }
+  return false;
+}
 
 SmallVector<int64_t> getIntArrayAttr(Operation *op, StringRef attrName) {
   SmallVector<int64_t> result;
@@ -147,6 +176,8 @@ bool collectAllocations(func::FuncOp fn,
     SymbolRefAttr opCtx = fnCtx;
     if (auto hi = dyn_cast<HostIntrinsicOp>(op)) {
       opCtx = hi.getContextAttr();
+    } else if (auto ti = dyn_cast<TpuIntrinsicOp>(op)) {
+      opCtx = ti.getContextAttr();
     } else if (auto c = op->getAttrOfType<SymbolRefAttr>("metreon.context")) {
       opCtx = c;
     }
@@ -271,6 +302,20 @@ void computeOwnDataflow(func::FuncOp fn,
 }
 
 Operation *emitFreeOp(OpBuilder &b, const AllocDescriptor &alloc) {
+  if (StringRef(alloc.space).starts_with("tpu::")) {
+    StringRef freeKind = "tpu::free_vmem";
+    if (alloc.space == "tpu::smem") freeKind = "tpu::free_smem";
+    else if (alloc.space == "tpu::hbm") freeKind = "tpu::free_hbm";
+    OperationState st(alloc.loc, TpuIntrinsicOp::getOperationName());
+    st.addAttribute("kind", b.getStringAttr(freeKind));
+    st.addAttribute("context", alloc.context);
+    st.addOperands(alloc.handle);
+    Operation *freeOp = b.create(st);
+    freeOp->setAttr("metreon.dropped_alloc_id",
+                    b.getI64IntegerAttr(alloc.allocId));
+    freeOp->setAttr("metreon.auto_drop", b.getUnitAttr());
+    return freeOp;
+  }
   const StringRef freeKind =
       alloc.space == "gpu" ? StringRef("gpu::free") : StringRef("host::free");
   OperationState st(alloc.loc, HostIntrinsicOp::getOperationName());
@@ -339,11 +384,14 @@ struct AutoAwaitScope {
   int64_t scopeId = 0;
   std::string lifetime;
   SymbolRefAttr context;
+  std::string waitKind = "gpu::wait";
 };
 
 void emitWaitOp(OpBuilder &b, Location loc, const AutoAwaitScope &scope) {
-  OperationState st(loc, HostIntrinsicOp::getOperationName());
-  st.addAttribute("kind", b.getStringAttr("gpu::wait"));
+  const bool isTpu = StringRef(scope.waitKind).starts_with("tpu::");
+  OperationState st(loc, isTpu ? TpuIntrinsicOp::getOperationName()
+                               : HostIntrinsicOp::getOperationName());
+  st.addAttribute("kind", b.getStringAttr(scope.waitKind));
   st.addAttribute("context", scope.context);
   Operation *waitOp = b.create(st);
   waitOp->setAttr("metreon.loan_release_lifetime",
@@ -351,8 +399,9 @@ void emitWaitOp(OpBuilder &b, Location loc, const AutoAwaitScope &scope) {
   waitOp->setAttr("metreon.auto_await", b.getUnitAttr());
 }
 
-// Stage 1 (MEM-2): Lower structured `gpu::scope(@cx) @exec` exits to explicit
-// `gpu::wait` operations strictly BEFORE any buffer drops on the same exit.
+// Stage 1 (MEM-2 / G7): Lower structured `gpu::scope(@cx) @exec` and
+// `TpuDmaStream` (`@exec`) exits to explicit `gpu::wait` / `tpu::wait_dma`
+// operations strictly BEFORE any buffer drops on the same exit.
 LogicalResult lowerStructuredAutoAwaitScopes(func::FuncOp fn) {
   auto arr = fn->getAttrOfType<ArrayAttr>("metreon.auto_await_scopes");
   if (!arr || arr.empty()) return success();
@@ -367,12 +416,14 @@ LogicalResult lowerStructuredAutoAwaitScopes(func::FuncOp fn) {
     auto sid = dict.getAs<IntegerAttr>("scope_id");
     auto life = dict.getAs<StringAttr>("lifetime");
     auto ctx = dict.getAs<SymbolRefAttr>("context");
+    auto wk = dict.getAs<StringAttr>("wait_kind");
     if (!sid || !life || !ctx) {
       fn.emitOpError("incomplete metreon.auto_await_scopes entry");
       return failure();
     }
-    scopeById[sid.getInt()] =
-        AutoAwaitScope{sid.getInt(), life.getValue().str(), ctx};
+    scopeById[sid.getInt()] = AutoAwaitScope{
+        sid.getInt(), life.getValue().str(), ctx,
+        wk ? wk.getValue().str() : std::string("gpu::wait")};
   }
 
   // Forward may-active loan-lifetime analysis over CFG.
@@ -387,8 +438,7 @@ LogicalResult lowerStructuredAutoAwaitScopes(func::FuncOp fn) {
       active.insert(acq.getValue().str());
     }
     if (auto rel = op.getAttrOfType<StringAttr>("metreon.loan_release_lifetime")) {
-      if (rel.getValue().empty()) active.clear();
-      else active.erase(rel.getValue().str());
+      eraseMatchingLoans(active, rel.getValue());
     }
   };
   bool changed = true;
@@ -431,7 +481,7 @@ LogicalResult lowerStructuredAutoAwaitScopes(func::FuncOp fn) {
         if (containsScope(dstScopes, sc)) continue;
         auto it = scopeById.find(sc);
         if (it == scopeById.end()) continue;
-        if (beforeTerm.contains(it->second.lifetime)) {
+        if (hasMatchingLoan(beforeTerm, it->second.lifetime)) {
           exited.push_back(it->second);
         }
       }
@@ -543,10 +593,8 @@ void insertEarlyLastUseDrops(func::FuncOp fn,
         }
       }
       if (auto relLife = op.getAttrOfType<StringAttr>("metreon.loan_release_lifetime")) {
-        const std::string life = relLife.getValue().str();
         for (auto &set : loans) {
-          if (life.empty()) set.clear();
-          else set.erase(life);
+          eraseMatchingLoans(set, relLife.getValue());
         }
       }
     };
@@ -675,10 +723,8 @@ void insertEarlyLastUseDrops(func::FuncOp fn,
           }
         }
         if (auto relLife = op->getAttrOfType<StringAttr>("metreon.loan_release_lifetime")) {
-          const std::string life = relLife.getValue().str();
           for (auto &set : curLoans) {
-            if (life.empty()) set.clear();
-            else set.erase(life);
+            eraseMatchingLoans(set, relLife.getValue());
           }
         }
         if (op->hasAttr("metreon.dropped_alloc_id")) continue;

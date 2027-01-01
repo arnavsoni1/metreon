@@ -91,7 +91,8 @@ bool payloadType(Type type) {
     auto name = source.getAs<StringAttr>("name").getValue();
     // Contexts and lifetimes are compile-time evidence, never runtime payloads.
     if (name == "Context" || name == "Lifetime" || name.starts_with("Host::") ||
-        name.starts_with("Gpu::") || source.get("context")) return false;
+        name.starts_with("Gpu::") || name.starts_with("Tpu::") ||
+        source.get("context")) return false;
   }
   return !isa<NoneType>(type);
 }
@@ -317,13 +318,47 @@ LogicalResult TransitionOp::verifySymbolUses(SymbolTableCollection &tables) {
              ar.getArguments().size() == er.getArguments().size();
     }
     if (auto am = dyn_cast<MemRefType>(actual)) {
-      if (auto eu = dyn_cast<UnresolvedType>(expected)) {
+      Type unwrappedExpected = expected;
+      while (true) {
+        if (auto ow = dyn_cast<OwnedType>(unwrappedExpected)) {
+          unwrappedExpected = ow.getValueType();
+        } else if (auto vw = dyn_cast<ViewType>(unwrappedExpected)) {
+          unwrappedExpected = vw.getValueType();
+        } else {
+          break;
+        }
+      }
+      if (auto eu = dyn_cast<UnresolvedType>(unwrappedExpected)) {
         DictionaryAttr dict = eu.getSourceType();
         if (auto n = dict.getAs<StringAttr>("name")) {
           const StringRef name = n.getValue();
           if (name == "gpu::span" || name == "gpu::shared_span" ||
               name == "host::span") {
             return am.getRank() == 1 && am.getElementType().isF32();
+          }
+          if (name == "tpu::hbm_span" || name == "tpu::vmem_span" ||
+              name == "tpu::smem_span" || name == "tpu::remote_hbm_span" ||
+              name == "tpu::vmem_tile" || name == "tpu::smem_tile" ||
+              name == "tpu::hbm_buffer") {
+            if (am.getRank() < 1) return false;
+            if (auto args = dict.getAs<ArrayAttr>("arguments");
+                args && !args.empty()) {
+              if (auto elemDict = dyn_cast<DictionaryAttr>(args[0])) {
+                if (auto en = elemDict.getAs<StringAttr>("name")) {
+                  const StringRef e = en.getValue();
+                  Type et = am.getElementType();
+                  if (e == "bf16") return et.isBF16();
+                  if (e == "f16") return et.isF16();
+                  if (e == "f32") return et.isF32();
+                  if (e == "f64") return et.isF64();
+                  if (e == "i8" || e == "u8") return et.isInteger(8);
+                  if (e == "i16" || e == "u16") return et.isInteger(16);
+                  if (e == "i32" || e == "u32") return et.isInteger(32);
+                  if (e == "i64" || e == "u64") return et.isInteger(64);
+                }
+              }
+            }
+            return true;
           }
         }
       }
@@ -668,6 +703,15 @@ LogicalResult HostIntrinsicOp::verifySymbolUses(SymbolTableCollection &tables) {
       return emitOpError("launch arguments disagree with the kernel declaration");
   }
   return success();
+}
+
+LogicalResult TpuIntrinsicOp::verify() {
+  if (!getKind().starts_with("tpu::"))
+    return emitOpError("unsupported TPU intrinsic kind");
+  return success();
+}
+LogicalResult TpuIntrinsicOp::verifySymbolUses(SymbolTableCollection &tables) {
+  return references(*this, tables);
 }
 
 #define METREON_GROUP_VERIFY(NAME) \

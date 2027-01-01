@@ -59,6 +59,15 @@ def Metreon_HostIntrinsicOp : Metreon_Op<"host_intrinsic", [
   let hasVerifier = 1;
 }
 
+def Metreon_TpuIntrinsicOp : Metreon_Op<"tpu_intrinsic", [
+    DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+  let summary = "Context-authorized TPU scratchpad, DMA, semaphore, or compute intrinsic";
+  let arguments = (ins StrAttr:$kind, SymbolRefAttr:$context,
+      OptionalAttr<SymbolRefAttr>:$callee, Variadic<AnyType>:$inputs);
+  let results = (outs Variadic<AnyType>:$outputs);
+  let hasVerifier = 1;
+}
+
 class Metreon_DeclarationGroup<string mnemonic> : Metreon_Op<mnemonic, [
     Symbol, SymbolTable, IsolatedFromAbove, GraphRegionNoTerminator,
     DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {

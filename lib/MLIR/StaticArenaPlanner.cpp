@@ -27,10 +27,52 @@ namespace {
 
 constexpr int64_t kGpuAlignmentElems = 64;  // 64 * 4B = 256B CUDA/AMDGPU align
 constexpr int64_t kHostAlignmentElems = 16; // 16 * 4B = 64B cache-line align
+constexpr int64_t kTpuTileSublanes = 8;
+constexpr int64_t kTpuTileLanes = 128;
+constexpr int64_t kTpuVregTileElems = kTpuTileSublanes * kTpuTileLanes; // 1024
+constexpr int64_t kTpuSmemAlignmentBytes = 64;
 
 int64_t alignUp(int64_t value, int64_t alignment) {
   if (alignment <= 1 || value <= 0) return value;
   return ((value + alignment - 1) / alignment) * alignment;
+}
+
+bool loanMatchesRelease(StringRef loanKey, StringRef releaseKey) {
+  if (releaseKey.empty()) return true;
+  if (loanKey == releaseKey) return true;
+  if (loanKey.size() > releaseKey.size() + 2 &&
+      loanKey.starts_with(releaseKey) &&
+      loanKey.substr(releaseKey.size(), 2) == "::") {
+    return true;
+  }
+  return false;
+}
+
+void eraseMatchingLoans(std::set<std::string> &loans, StringRef releaseKey) {
+  if (releaseKey.empty()) {
+    loans.clear();
+    return;
+  }
+  for (auto it = loans.begin(); it != loans.end();) {
+    if (loanMatchesRelease(*it, releaseKey)) it = loans.erase(it);
+    else ++it;
+  }
+}
+
+int64_t getAllocElemBytes(Operation *op) {
+  if (auto eb = op->getAttrOfType<IntegerAttr>("metreon.elem_bytes")) {
+    if (eb.getInt() > 0) return eb.getInt();
+  }
+  if (op->getNumResults() == 1) {
+    if (auto mr = dyn_cast<MemRefType>(op->getResult(0).getType())) {
+      Type et = mr.getElementType();
+      if (et.isIntOrFloat()) {
+        const unsigned bits = et.getIntOrFloatBitWidth();
+        if (bits >= 8) return static_cast<int64_t>(bits / 8);
+      }
+    }
+  }
+  return 4;
 }
 
 SmallVector<int64_t> getIntArrayAttr(Operation *op, StringRef name) {
@@ -51,6 +93,49 @@ struct SizeExpr {
   int64_t coeff = 0;    // constant element count OR positive multiplier
   bool valid = false;
 };
+
+int64_t computeAlignedAllocUnits(Operation *op, StringRef space,
+                                 const SizeExpr &sz, int64_t elemBytes) {
+  if (sz.base) return sz.coeff;
+  if (space == "gpu") return alignUp(sz.coeff, kGpuAlignmentElems);
+  if (space == "host") return alignUp(sz.coeff, kHostAlignmentElems);
+  if (space == "tpu::vmem") {
+    int64_t dtypeBytes = elemBytes;
+    if (auto db = op->getAttrOfType<IntegerAttr>("metreon.dtype_bytes");
+        db && db.getInt() > 0) {
+      dtypeBytes = db.getInt();
+    }
+    SmallVector<int64_t> dims = getIntArrayAttr(op, "metreon.tile_shape");
+    if (dims.empty()) {
+      if (auto dense = op->getAttrOfType<DenseI64ArrayAttr>("metreon.tile_shape")) {
+        for (int64_t d : dense.asArrayRef()) dims.push_back(d);
+      }
+    }
+    int64_t alignedBytes = 0;
+    if (dims.size() >= 2) {
+      int64_t batch = 1;
+      for (std::size_t k = 0; k + 2 < dims.size(); ++k) {
+        if (dims[k] > 0) batch *= dims[k];
+      }
+      const int64_t rows = std::max<int64_t>(1, batch * dims[dims.size() - 2]);
+      const int64_t cols = std::max<int64_t>(1, dims[dims.size() - 1]);
+      alignedBytes = alignUp(rows, kTpuTileSublanes) *
+                     alignUp(cols, kTpuTileLanes) * dtypeBytes;
+    } else {
+      const int64_t rawBytes = sz.coeff * elemBytes;
+      const int64_t elemCount =
+          std::max<int64_t>(1, (rawBytes + dtypeBytes - 1) / dtypeBytes);
+      alignedBytes = alignUp(elemCount, kTpuVregTileElems) * dtypeBytes;
+    }
+    return std::max<int64_t>(sz.coeff, (alignedBytes + elemBytes - 1) / elemBytes);
+  }
+  if (space == "tpu::smem") {
+    const int64_t alignedBytes =
+        alignUp(sz.coeff * elemBytes, kTpuSmemAlignmentBytes);
+    return std::max<int64_t>(sz.coeff, (alignedBytes + elemBytes - 1) / elemBytes);
+  }
+  return sz.coeff;
+}
 
 SizeExpr analyzeSizeExpr(Value v) {
   if (!v) return {};
@@ -102,7 +187,9 @@ Value materializeUnits(OpBuilder &b, Location loc, Value symbolicBase,
 
 struct MemberAlloc {
   int64_t allocId = -1;
-  HostIntrinsicOp allocOp;
+  Operation *allocOp = nullptr;
+  SymbolRefAttr contextAttr;
+  int64_t elemBytes = 4;
   std::string space;
   std::string lifetime;
   int64_t scopeId = 0;
@@ -169,21 +256,30 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
       dropsByAlloc[d.getInt()].push_back(op);
   });
 
-  // Collect candidate non-escaping allocs grouped by `(scopeId, space, baseValue)`.
+  // Collect candidate non-escaping allocs grouped by `(scopeId, space, resultType, baseValue)`.
   struct GroupKey {
     int64_t scopeId;
     std::string space;
+    Type resultType;
     Value symbolicBase;
     bool operator<(const GroupKey &o) const {
       if (scopeId != o.scopeId) return scopeId < o.scopeId;
       if (space != o.space) return space < o.space;
+      if (resultType.getAsOpaquePointer() != o.resultType.getAsOpaquePointer())
+        return resultType.getAsOpaquePointer() <
+               o.resultType.getAsOpaquePointer();
       return symbolicBase.getAsOpaquePointer() <
              o.symbolicBase.getAsOpaquePointer();
     }
   };
 
   std::map<GroupKey, std::vector<MemberAlloc>> groups;
-  fn.walk([&](HostIntrinsicOp op) {
+  fn.walk([&](Operation *op) {
+    SymbolRefAttr ctxAttr;
+    if (auto hi = dyn_cast<HostIntrinsicOp>(op)) ctxAttr = hi.getContextAttr();
+    else if (auto ti = dyn_cast<TpuIntrinsicOp>(op)) ctxAttr = ti.getContextAttr();
+    else return;
+
     if (op->hasAttr("metreon.is_static_slab")) return;
     if (auto pol = op->getAttrOfType<StringAttr>("metreon.alloc_policy")) {
       if (pol.getValue() == "scoped_drop" || pol.getValue() == "dry_run") return;
@@ -191,27 +287,29 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
     auto idAttr = op->getAttrOfType<IntegerAttr>("metreon.alloc_id");
     auto spaceAttr = op->getAttrOfType<StringAttr>("metreon.alloc_space");
     auto scopeAttr = op->getAttrOfType<IntegerAttr>("metreon.scope_id");
-    if (!idAttr || !spaceAttr || op.getInputs().size() != 1 ||
-        op.getNumResults() != 1)
+    if (!idAttr || !spaceAttr || op->getNumOperands() != 1 ||
+        op->getNumResults() != 1)
       return;
     const int64_t aid = idAttr.getInt();
     if (movedIds.contains(aid) || flaggedIds.contains(aid)) return;
     const int64_t scopeId = scopeAttr ? scopeAttr.getInt() : 0;
     if (isInsideLoopWithinScope(op->getBlock(), scopeId)) return;
 
-    SizeExpr sz = analyzeSizeExpr(op.getInputs()[0]);
+    SizeExpr sz = analyzeSizeExpr(op->getOperand(0));
     if (!sz.valid || sz.coeff <= 0) return;
 
     const std::string space = spaceAttr.getValue().str();
-    if (space != "gpu" && space != "host") return;
+    if (space != "gpu" && space != "host" && space != "tpu::vmem" &&
+        space != "tpu::smem")
+      return;
 
-    const int64_t aligned =
-        sz.base ? sz.coeff
-                : alignUp(sz.coeff, space == "gpu" ? kGpuAlignmentElems
-                                                   : kHostAlignmentElems);
+    const int64_t elemBytes = getAllocElemBytes(op);
+    const int64_t aligned = computeAlignedAllocUnits(op, space, sz, elemBytes);
     MemberAlloc member;
     member.allocId = aid;
     member.allocOp = op;
+    member.contextAttr = ctxAttr;
+    member.elemBytes = elemBytes;
     member.space = space;
     if (auto l = op->getAttrOfType<StringAttr>("metreon.lifetime"))
       member.lifetime = l.getValue().str();
@@ -220,7 +318,8 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
     member.alignedUnits = aligned;
     if (auto dIt = dropsByAlloc.find(aid); dIt != dropsByAlloc.end())
       member.dropOps = dIt->second;
-    groups[{scopeId, space, sz.base}].push_back(std::move(member));
+    groups[{scopeId, space, op->getResult(0).getType(), sz.base}].push_back(
+        std::move(member));
   });
 
   DominanceInfo domInfo(fn);
@@ -231,7 +330,7 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
 
     // Require the first member's block to dominate all other members (and the
     // symbolic size base, if any, to dominate that insertion point).
-    Operation *firstAllocOp = members.front().allocOp.getOperation();
+    Operation *firstAllocOp = members.front().allocOp;
     bool dominatesAll = true;
     for (auto &m : members) {
       if (!domInfo.dominates(firstAllocOp->getBlock(), m.allocOp->getBlock())) {
@@ -240,7 +339,7 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
       }
       if (firstAllocOp->getBlock() == m.allocOp->getBlock() &&
           m.allocOp->isBeforeInBlock(firstAllocOp)) {
-        firstAllocOp = m.allocOp.getOperation();
+        firstAllocOp = m.allocOp;
       }
     }
     if (!dominatesAll) continue;
@@ -250,21 +349,16 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
       }
     }
 
-    // Map member alloc_ids to dense indices [0 .. M-1] and compute each
-    // member's nearest dominating insertion point right before its first use
-    // (sinking slices that are declared early at top-of-scope so disjoint
-    // phases such as Phase 1/2 `d_q_last` and Phase 3 `d_logits` cleanly reuse
-    // slab offsets!).
     const std::size_t M = members.size();
     std::map<int64_t, std::size_t> memberIdx;
     llvm::DenseMap<Value, std::size_t> valToMember;
     SmallVector<Operation *> sliceInsertPoints(M, nullptr);
     for (std::size_t i = 0; i < M; ++i) {
       memberIdx[members[i].allocId] = i;
-      valToMember[members[i].allocOp.getResult(0)] = i;
+      valToMember[members[i].allocOp->getResult(0)] = i;
       // Find nearest common dominating block of all non-drop uses.
       Block *ncaBlock = nullptr;
-      for (Operation *user : members[i].allocOp.getResult(0).getUsers()) {
+      for (Operation *user : members[i].allocOp->getResult(0).getUsers()) {
         if (user->hasAttr("metreon.dropped_alloc_id")) continue;
         Block *uBlock = user->getBlock();
         ncaBlock = ncaBlock ? domInfo.findNearestCommonDominator(ncaBlock, uBlock)
@@ -273,22 +367,19 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
       if (!ncaBlock ||
           !domInfo.dominates(firstAllocOp->getBlock(), ncaBlock) ||
           isInsideLoopWithinScope(ncaBlock, key.scopeId)) {
-        sliceInsertPoints[i] = members[i].allocOp.getOperation();
+        sliceInsertPoints[i] = members[i].allocOp;
       } else {
-        // Place right before the earliest non-drop user in `ncaBlock` (or
-        // before `ncaBlock`'s terminator if all users are in dominated children).
         Operation *earliest = ncaBlock->getTerminator();
-        for (Operation *user : members[i].allocOp.getResult(0).getUsers()) {
+        for (Operation *user : members[i].allocOp->getResult(0).getUsers()) {
           if (user->hasAttr("metreon.dropped_alloc_id")) continue;
           if (user->getBlock() == ncaBlock && user->isBeforeInBlock(earliest)) {
             earliest = user;
           }
         }
-        // Ensure `countVal` (if defined by an op) dominates `earliest`.
-        Value cnt = members[i].allocOp.getInputs()[0];
+        Value cnt = members[i].allocOp->getOperand(0);
         if (Operation *cntDef = cnt.getDefiningOp();
             cntDef && !domInfo.properlyDominates(cntDef, earliest)) {
-          sliceInsertPoints[i] = members[i].allocOp.getOperation();
+          sliceInsertPoints[i] = members[i].allocOp;
         } else {
           sliceInsertPoints[i] = earliest;
         }
@@ -353,10 +444,8 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
         }
       }
       if (auto rel = op.getAttrOfType<StringAttr>("metreon.loan_release_lifetime")) {
-        const std::string life = rel.getValue().str();
         for (auto &ls : loans) {
-          if (life.empty()) ls.clear();
-          else ls.erase(life);
+          eraseMatchingLoans(ls, rel.getValue());
         }
       }
     };
@@ -457,14 +546,26 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
     builder.setInsertionPoint(firstAllocOp);
     const Location slabLoc = firstAllocOp->getLoc();
     Value peakVal = materializeUnits(builder, slabLoc, key.symbolicBase, peakUnits);
-    const StringRef allocKind =
-        key.space == "gpu" ? StringRef("gpu::alloc") : StringRef("host::alloc");
-    const StringRef sliceKind =
-        key.space == "gpu" ? StringRef("gpu::slab_slice") : StringRef("host::slab_slice");
-    const auto slabCtx = members.front().allocOp.getContextAttr();
-    const Type memrefTy = members.front().allocOp.getResult(0).getType();
+    const bool isTpuSpace = StringRef(key.space).starts_with("tpu::");
+    StringRef allocKind = "host::alloc";
+    StringRef sliceKind = "host::slab_slice";
+    if (key.space == "gpu") {
+      allocKind = "gpu::alloc";
+      sliceKind = "gpu::slab_slice";
+    } else if (key.space == "tpu::vmem") {
+      allocKind = "tpu::alloc_vmem";
+      sliceKind = "tpu::vmem_slab_slice";
+    } else if (key.space == "tpu::smem") {
+      allocKind = "tpu::alloc_smem";
+      sliceKind = "tpu::smem_slab_slice";
+    }
+    const auto slabCtx = members.front().contextAttr;
+    const Type memrefTy = members.front().allocOp->getResult(0).getType();
+    const StringRef intrinsicOpName =
+        isTpuSpace ? TpuIntrinsicOp::getOperationName()
+                   : HostIntrinsicOp::getOperationName();
 
-    OperationState slabState(slabLoc, HostIntrinsicOp::getOperationName());
+    OperationState slabState(slabLoc, intrinsicOpName);
     slabState.addAttribute("kind", builder.getStringAttr(allocKind));
     slabState.addAttribute("context", slabCtx);
     slabState.addOperands(peakVal);
@@ -475,6 +576,8 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
     slabOp->setAttr("metreon.alloc_id", builder.getI64IntegerAttr(slabAllocId));
     slabOp->setAttr("metreon.alloc_space", builder.getStringAttr(key.space));
     slabOp->setAttr("metreon.scope_id", builder.getI64IntegerAttr(key.scopeId));
+    slabOp->setAttr("metreon.elem_bytes",
+                    builder.getI64IntegerAttr(members.front().elemBytes));
     if (!members.front().lifetime.empty())
       slabOp->setAttr("metreon.lifetime",
                       builder.getStringAttr(members.front().lifetime));
@@ -492,13 +595,12 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
       auto &m = members[i];
       builder.setInsertionPoint(sliceInsertPoints[i]);
       Value offVal =
-          materializeUnits(builder, m.allocOp.getLoc(), key.symbolicBase,
+          materializeUnits(builder, m.allocOp->getLoc(), key.symbolicBase,
                            m.offsetUnits);
-      Value countVal = m.allocOp.getInputs()[0];
-      OperationState sliceState(m.allocOp.getLoc(),
-                                HostIntrinsicOp::getOperationName());
+      Value countVal = m.allocOp->getOperand(0);
+      OperationState sliceState(m.allocOp->getLoc(), intrinsicOpName);
       sliceState.addAttribute("kind", builder.getStringAttr(sliceKind));
-      sliceState.addAttribute("context", m.allocOp.getContextAttr());
+      sliceState.addAttribute("context", m.contextAttr);
       sliceState.addOperands(ValueRange{slabHandle, offVal, countVal});
       sliceState.addTypes(memrefTy);
       Operation *sliceOp = builder.create(sliceState);
@@ -510,7 +612,11 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
                        builder.getI64IntegerAttr(m.offsetUnits));
       sliceOp->setAttr("metreon.slab_size_units",
                        builder.getI64IntegerAttr(m.alignedUnits));
-      m.allocOp.getResult(0).replaceAllUsesWith(sliceOp->getResult(0));
+      if (auto ts = m.allocOp->getAttr("metreon.tile_shape"))
+        sliceOp->setAttr("metreon.tile_shape", ts);
+      if (auto db = m.allocOp->getAttr("metreon.dtype_bytes"))
+        sliceOp->setAttr("metreon.dtype_bytes", db);
+      m.allocOp->getResult(0).replaceAllUsesWith(sliceOp->getResult(0));
     }
 
     // Rewrite `metreon.loan_alloc_ids` referencing any packed member to also
@@ -548,7 +654,7 @@ LogicalResult planFunctionSlabs(func::FuncOp fn,
     // Erase individual member drops and original member allocs.
     for (auto &m : members) {
       for (Operation *dropOp : m.dropOps) dropOp->erase();
-      m.allocOp.erase();
+      m.allocOp->erase();
     }
 
     anySlabCreated = true;
@@ -684,10 +790,8 @@ LogicalResult planFunctionRingPools(func::FuncOp fn,
         }
       }
       if (auto rel = op.getAttrOfType<StringAttr>("metreon.loan_release_lifetime")) {
-        const std::string life = rel.getValue().str();
         for (auto &ls : loans) {
-          if (life.empty()) ls.clear();
-          else ls.erase(life);
+          eraseMatchingLoans(ls, rel.getValue());
         }
       }
     };
@@ -954,10 +1058,8 @@ LogicalResult planFunctionDryRuns(func::FuncOp fn,
         }
       }
       if (auto rel = op.getAttrOfType<StringAttr>("metreon.loan_release_lifetime")) {
-        const std::string life = rel.getValue().str();
         for (auto &ls : loans) {
-          if (life.empty()) ls.clear();
-          else ls.erase(life);
+          eraseMatchingLoans(ls, rel.getValue());
         }
       }
     };
@@ -1148,13 +1250,16 @@ LogicalResult planFunctionDryRuns(func::FuncOp fn,
 // verifier for static slab slices.
 LogicalResult verifyFunctionSlabDisjointness(
     func::FuncOp fn, std::optional<int64_t> maxGpuSlabBytes,
-    std::optional<int64_t> maxHostSlabBytes) {
+    std::optional<int64_t> maxHostSlabBytes,
+    std::optional<int64_t> maxTpuVmemBytes,
+    std::optional<int64_t> maxTpuSmemBytes) {
   if (fn.isExternal() || fn.getBody().empty()) return success();
 
   struct SlabInfo {
     int64_t slabId = -1;
     std::string space;
     int64_t peakUnits = 0;
+    int64_t elemBytes = 4;
     bool isSymbolic = false;
     Operation *op = nullptr;
   };
@@ -1166,11 +1271,19 @@ LogicalResult verifyFunctionSlabDisjointness(
     Value result;
     Operation *op = nullptr;
   };
+  struct TopLevelTpuAlloc {
+    int64_t allocId = -1;
+    std::string space;
+    int64_t bytes = 0;
+    Operation *op = nullptr;
+  };
 
   std::map<int64_t, SlabInfo> slabs;
   std::vector<SliceInfo> slices;
   std::map<int64_t, std::size_t> memberToSliceIdx;
   llvm::DenseMap<Value, std::size_t> valToSliceIdx;
+  std::vector<TopLevelTpuAlloc> topLevelTpuAllocs;
+  std::map<int64_t, std::size_t> tpuAllocIdx;
 
   bool valid = true;
   fn.walk([&](Operation *op) {
@@ -1184,11 +1297,12 @@ LogicalResult verifyFunctionSlabDisjointness(
         valid = false;
         return;
       }
+      const int64_t elemBytes = getAllocElemBytes(op);
       SlabInfo info{id.getInt(), space.getValue().str(), peak.getInt(),
-                    sym ? sym.getValue() : false, op};
+                    elemBytes, sym ? sym.getValue() : false, op};
       // Optional static byte-capacity ceiling check (for constant slabs).
       if (!info.isSymbolic) {
-        const int64_t bytes = info.peakUnits * 4;
+        const int64_t bytes = info.peakUnits * info.elemBytes;
         if (info.space == "gpu" && maxGpuSlabBytes && bytes > *maxGpuSlabBytes) {
           op->emitOpError("slab verifier: GPU static slab (" +
                           std::to_string(bytes) +
@@ -1204,8 +1318,61 @@ LogicalResult verifyFunctionSlabDisjointness(
                           std::to_string(*maxHostSlabBytes) + " bytes)");
           valid = false;
         }
+        if (info.space == "tpu::vmem" && maxTpuVmemBytes &&
+            bytes > *maxTpuVmemBytes) {
+          op->emitOpError("slab verifier: TPU VMEM static slab (" +
+                          std::to_string(bytes) +
+                          " bytes) exceeds profile capacity budget (" +
+                          std::to_string(*maxTpuVmemBytes) + " bytes)");
+          valid = false;
+        }
+        if (info.space == "tpu::smem" && maxTpuSmemBytes &&
+            bytes > *maxTpuSmemBytes) {
+          op->emitOpError("slab verifier: TPU SMEM static slab (" +
+                          std::to_string(bytes) +
+                          " bytes) exceeds profile capacity budget (" +
+                          std::to_string(*maxTpuSmemBytes) + " bytes)");
+          valid = false;
+        }
+        if (info.space == "tpu::vmem" || info.space == "tpu::smem") {
+          tpuAllocIdx[info.slabId] = topLevelTpuAllocs.size();
+          topLevelTpuAllocs.push_back(
+              TopLevelTpuAlloc{info.slabId, info.space, bytes, op});
+        }
       }
       slabs[info.slabId] = std::move(info);
+    } else if (auto id = op->getAttrOfType<IntegerAttr>("metreon.alloc_id")) {
+      auto spaceAttr = op->getAttrOfType<StringAttr>("metreon.alloc_space");
+      if (spaceAttr && (spaceAttr.getValue() == "tpu::vmem" ||
+                        spaceAttr.getValue() == "tpu::smem") &&
+          op->getNumOperands() >= 1) {
+        SizeExpr sz = analyzeSizeExpr(op->getOperand(0));
+        if (sz.valid && !sz.base && sz.coeff > 0) {
+          const int64_t elemBytes = getAllocElemBytes(op);
+          const int64_t alignedUnits = computeAlignedAllocUnits(
+              op, spaceAttr.getValue(), sz, elemBytes);
+          const int64_t bytes = alignedUnits * elemBytes;
+          if (spaceAttr.getValue() == "tpu::vmem" && maxTpuVmemBytes &&
+              bytes > *maxTpuVmemBytes) {
+            op->emitOpError("slab verifier: TPU VMEM allocation (" +
+                            std::to_string(bytes) +
+                            " bytes) exceeds profile capacity budget (" +
+                            std::to_string(*maxTpuVmemBytes) + " bytes)");
+            valid = false;
+          }
+          if (spaceAttr.getValue() == "tpu::smem" && maxTpuSmemBytes &&
+              bytes > *maxTpuSmemBytes) {
+            op->emitOpError("slab verifier: TPU SMEM allocation (" +
+                            std::to_string(bytes) +
+                            " bytes) exceeds profile capacity budget (" +
+                            std::to_string(*maxTpuSmemBytes) + " bytes)");
+            valid = false;
+          }
+          tpuAllocIdx[id.getInt()] = topLevelTpuAllocs.size();
+          topLevelTpuAllocs.push_back(TopLevelTpuAlloc{
+              id.getInt(), spaceAttr.getValue().str(), bytes, op});
+        }
+      }
     }
     if (auto parentAttr = op->getAttrOfType<IntegerAttr>("metreon.slab_parent_alloc_id")) {
       auto memAttr = op->getAttrOfType<IntegerAttr>("metreon.slab_member_id");
@@ -1225,6 +1392,82 @@ LogicalResult verifyFunctionSlabDisjointness(
     }
   });
   if (!valid) return failure();
+
+  // Check CFG-wide co-live total VMEM/SMEM peak across nested/concurrent
+  // top-level allocations whenever a profile ceiling is enforced.
+  if (!topLevelTpuAllocs.empty() && (maxTpuVmemBytes || maxTpuSmemBytes)) {
+    const std::size_t TA = topLevelTpuAllocs.size();
+    using ActiveBits = SmallVector<bool>;
+    llvm::DenseMap<Block *, ActiveBits> actIn, actOut;
+    for (Block &b : fn.getBody()) {
+      actIn[&b] = ActiveBits(TA, false);
+      actOut[&b] = ActiveBits(TA, false);
+    }
+    bool ch = true;
+    while (ch) {
+      ch = false;
+      for (Block &b : fn.getBody()) {
+        ActiveBits in(TA, false);
+        for (Block *pred : b.getPredecessors()) {
+          const auto &pOut = actOut[pred];
+          for (std::size_t i = 0; i < TA; ++i) in[i] = in[i] || pOut[i];
+        }
+        ActiveBits out = in;
+        for (Operation &op : b) {
+          if (auto id = op.getAttrOfType<IntegerAttr>("metreon.alloc_id")) {
+            if (auto it = tpuAllocIdx.find(id.getInt()); it != tpuAllocIdx.end())
+              out[it->second] = true;
+          }
+          if (auto dr = op.getAttrOfType<IntegerAttr>("metreon.dropped_alloc_id")) {
+            if (auto it = tpuAllocIdx.find(dr.getInt()); it != tpuAllocIdx.end())
+              out[it->second] = false;
+          }
+        }
+        if (in != actIn[&b] || out != actOut[&b]) {
+          actIn[&b] = std::move(in);
+          actOut[&b] = std::move(out);
+          ch = true;
+        }
+      }
+    }
+    for (Block &b : fn.getBody()) {
+      ActiveBits cur = actIn[&b];
+      for (Operation &op : b) {
+        if (auto id = op.getAttrOfType<IntegerAttr>("metreon.alloc_id")) {
+          if (auto it = tpuAllocIdx.find(id.getInt()); it != tpuAllocIdx.end()) {
+            cur[it->second] = true;
+            int64_t vmemSum = 0, smemSum = 0;
+            for (std::size_t i = 0; i < TA; ++i) {
+              if (!cur[i]) continue;
+              if (topLevelTpuAllocs[i].space == "tpu::vmem")
+                vmemSum += topLevelTpuAllocs[i].bytes;
+              else if (topLevelTpuAllocs[i].space == "tpu::smem")
+                smemSum += topLevelTpuAllocs[i].bytes;
+            }
+            if (maxTpuVmemBytes && vmemSum > *maxTpuVmemBytes) {
+              op.emitOpError("slab verifier: co-live TPU VMEM peak (" +
+                             std::to_string(vmemSum) +
+                             " bytes) exceeds profile capacity budget (" +
+                             std::to_string(*maxTpuVmemBytes) + " bytes)");
+              return failure();
+            }
+            if (maxTpuSmemBytes && smemSum > *maxTpuSmemBytes) {
+              op.emitOpError("slab verifier: co-live TPU SMEM peak (" +
+                             std::to_string(smemSum) +
+                             " bytes) exceeds profile capacity budget (" +
+                             std::to_string(*maxTpuSmemBytes) + " bytes)");
+              return failure();
+            }
+          }
+        }
+        if (auto dr = op.getAttrOfType<IntegerAttr>("metreon.dropped_alloc_id")) {
+          if (auto it = tpuAllocIdx.find(dr.getInt()); it != tpuAllocIdx.end())
+            cur[it->second] = false;
+        }
+      }
+    }
+  }
+
   if (slices.empty()) return success();
 
   // Check bounds `[0, peakUnits]` for every slice.
@@ -1442,10 +1685,13 @@ std::unique_ptr<Pass> createMetreonStaticArenaPlannerPass() {
 
 LogicalResult verifyStaticSlabDisjointness(
     ModuleOp module, std::optional<int64_t> maxGpuSlabBytes,
-    std::optional<int64_t> maxHostSlabBytes) {
+    std::optional<int64_t> maxHostSlabBytes,
+    std::optional<int64_t> maxTpuVmemBytes,
+    std::optional<int64_t> maxTpuSmemBytes) {
   for (func::FuncOp fn : module.getOps<func::FuncOp>()) {
     if (failed(verifyFunctionSlabDisjointness(fn, maxGpuSlabBytes,
-                                              maxHostSlabBytes)))
+                                              maxHostSlabBytes, maxTpuVmemBytes,
+                                              maxTpuSmemBytes)))
       return failure();
   }
   return success();

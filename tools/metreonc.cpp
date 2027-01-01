@@ -3,12 +3,16 @@
 #include "metreon/GraphIR/Passes.h"
 #include "metreon/Parser/Parser.h"
 #include "metreon/Verification/CertifiedWitness.h"
+#include "metreon/Verification/TPUProfile.h"
 #ifdef METREON_ENABLE_MLIR
 #include "metreon/MLIR/Import.h"
 #include "metreon/MLIR/HostLowering.h"
 #include "metreon/MLIR/GPULowering.h"
 #include "metreon/MLIR/DeviceExecution.h"
 #include "metreon/CodeGen/AOT.h"
+#if defined(METREON_ENABLE_MOSAIC_TPU) && METREON_ENABLE_MOSAIC_TPU
+#include "metreon/MLIR/TPULowering.h"
+#endif
 #include "mlir/IR/MLIRContext.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
@@ -29,15 +33,18 @@ struct Artifact { std::string format, extension, text; };
 
 void printUsage(std::ostream &output) {
   output << "usage: metreonc <input.mtr> [-o <executable>] [--target cuda|amdgpu] [--arch <chip>]\n"
-            "       metreonc --emit=graphir|mlir|llvm|gpu|nvvm|ptx|rocdl|amdgpu|hsaco [options] <input.mtr>\n"
+            "       metreonc --emit=graphir|mlir|llvm|gpu|nvvm|ptx|rocdl|amdgpu|hsaco|mosaic-tpu [options] <input.mtr>\n"
             "Default output is a native executable named after the input stem.\n"
             "Compilation never executes the program or initializes a GPU.\n"
             "GraphIR emission runs its default optimization passes unless --no-optimization is set.\n"
-            "Writes <input-stem>.graphir or .mlir (stdin for -) to\n"
-            "  tmp/graphir/, tmp/mlir/, tmp/llvm/, or tmp/gpu/ relative to the working directory.\n"
+            "Writes <input-stem>.graphir, .mlir, or .mosaic.mlir (stdin for -) to\n"
+            "  tmp/graphir/, tmp/mlir/, tmp/llvm/, tmp/gpu/, or tmp/mosaic-tpu/ relative to the working directory.\n"
             "MLIR requires METREON_ENABLE_MLIR=ON; --emit=mlir preserves deferred bodies.\n"
             "--emit=llvm converts checked host scalar GraphIR CFGs to LLVM-dialect MLIR.\n"
             "--emit=gpu lowers checked GPU scalar control flow to affine/scf MLIR.\n"
+            "--emit=mosaic-tpu lowers verified Tpu::* kernels/pipelines to Mosaic `tpu` MLIR (requires METREON_ENABLE_MOSAIC_TPU=ON).\n"
+            "  --target=tpu-v4|tpu-v5e|tpu-v5p|tpu-v6e selects the TPU hardware profile (default: tpu-v5e).\n"
+            "  --mosaic-wait-dma2 selects the `tpu.wait_dma2` schema variant.\n"
             "--context-only selects live device bodies while retaining GraphIR optimization passes.\n"
             "--emit=nvvm and --emit=ptx imply --context-only and preserve intermediate artifacts.\n"
             "Executable emission uses the context-only profile and writes only the linked binary.\n"
@@ -119,6 +126,7 @@ int main(int argc, char **argv) {
   std::string outputPath, architecture;
   std::string gpuTarget = "cuda";
   bool explicitTarget = false;
+  bool mosaicWaitDma2 = false;
 
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
@@ -126,7 +134,7 @@ int main(int argc, char **argv) {
       printUsage(std::cout);
       return 0;
     }
-    if (argument == "--emit=exe" || argument == "--emit=graphir" || argument == "--emit=mlir" || argument == "--emit=llvm" || argument == "--emit=gpu" || argument == "--emit=nvvm" || argument == "--emit=ptx" || argument == "--emit=rocdl" || argument == "--emit=amdgpu" || argument == "--emit=hsaco") {
+    if (argument == "--emit=exe" || argument == "--emit=graphir" || argument == "--emit=mlir" || argument == "--emit=llvm" || argument == "--emit=gpu" || argument == "--emit=nvvm" || argument == "--emit=ptx" || argument == "--emit=rocdl" || argument == "--emit=amdgpu" || argument == "--emit=hsaco" || argument == "--emit=mosaic-tpu") {
       emitFormat = argument.substr(7);
       continue;
     }
@@ -135,8 +143,9 @@ int main(int argc, char **argv) {
                                std::string(argv[index + 1]) != "mlir" && std::string(argv[index + 1]) != "llvm" &&
                                std::string(argv[index + 1]) != "gpu" && std::string(argv[index + 1]) != "nvvm" &&
                                std::string(argv[index + 1]) != "ptx" && std::string(argv[index + 1]) != "rocdl" &&
-                               std::string(argv[index + 1]) != "amdgpu" && std::string(argv[index + 1]) != "hsaco")) {
-        std::cerr << "metreonc: --emit requires exe, graphir, mlir, llvm, gpu, nvvm, ptx, rocdl, amdgpu, or hsaco\n";
+                               std::string(argv[index + 1]) != "amdgpu" && std::string(argv[index + 1]) != "hsaco" &&
+                               std::string(argv[index + 1]) != "mosaic-tpu")) {
+        std::cerr << "metreonc: --emit requires exe, graphir, mlir, llvm, gpu, nvvm, ptx, rocdl, amdgpu, hsaco, or mosaic-tpu\n";
         printUsage(std::cerr);
         return 1;
       }
@@ -148,6 +157,7 @@ int main(int argc, char **argv) {
       continue;
     }
     if (argument == "--context-only") { contextOnly = true; continue; }
+    if (argument == "--mosaic-wait-dma2") { mosaicWaitDma2 = true; continue; }
     if (argument.starts_with("--target=")) {
       gpuTarget = argument.substr(9); explicitTarget = true; continue;
     }
@@ -180,9 +190,24 @@ int main(int argc, char **argv) {
   }
 
   const std::string sourceName = inputPath == "-" ? "<stdin>" : inputPath;
+  const bool mosaicTpuFormat = emitFormat == "mosaic-tpu";
   const bool amdFormat = emitFormat == "rocdl" || emitFormat == "amdgpu" || emitFormat == "hsaco";
+  const bool isTpuTargetName = gpuTarget.starts_with("tpu-");
+  if (mosaicTpuFormat && !explicitTarget) gpuTarget = "tpu-v5e";
   if (amdFormat && !explicitTarget) gpuTarget = "amdgpu";
-  if ((gpuTarget != "cuda" && gpuTarget != "amdgpu") || (amdFormat && gpuTarget != "amdgpu") ||
+
+  std::optional<metreon::verification::TPUTargetProfile> tpuProfile;
+  if (mosaicTpuFormat) {
+    tpuProfile = metreon::verification::findTPUTargetProfile(gpuTarget);
+    if (!tpuProfile) {
+      std::cerr << "metreonc: Mosaic TPU target must be tpu-v4, tpu-v5e, tpu-v5p, or tpu-v6e\n";
+      return 1;
+    }
+  } else if (isTpuTargetName) {
+    std::cerr << "metreonc: TPU target `" << gpuTarget
+              << "` requires --emit=mosaic-tpu\n";
+    return 1;
+  } else if ((gpuTarget != "cuda" && gpuTarget != "amdgpu") || (amdFormat && gpuTarget != "amdgpu") ||
       ((emitFormat == "ptx" || emitFormat == "nvvm") && gpuTarget != "cuda")) {
     std::cerr << "metreonc: GPU target must be cuda or amdgpu and match the requested output dialect\n";
     return 1;
@@ -195,9 +220,20 @@ int main(int argc, char **argv) {
   }
 #ifndef METREON_ENABLE_MLIR
   if (emitFormat != "graphir") {
-    std::cerr << "metreonc: MLIR emission requires a build with METREON_ENABLE_MLIR=ON\n";
+    if (mosaicTpuFormat) {
+      std::cerr << "metreonc: --emit=mosaic-tpu requires a build with METREON_ENABLE_MLIR=ON and METREON_ENABLE_MOSAIC_TPU=ON\n";
+    } else {
+      std::cerr << "metreonc: MLIR emission requires a build with METREON_ENABLE_MLIR=ON\n";
+    }
     return 1;
   }
+#else
+#if !defined(METREON_ENABLE_MOSAIC_TPU) || !METREON_ENABLE_MOSAIC_TPU
+  if (mosaicTpuFormat) {
+    std::cerr << "metreonc: --emit=mosaic-tpu requires a build with METREON_ENABLE_MOSAIC_TPU=ON\n";
+    return 1;
+  }
+#endif
 #endif
   try {
     const std::string source = readSource(inputPath);
@@ -219,7 +255,8 @@ int main(int argc, char **argv) {
       return 0;
     }
 #endif
-    if (!outputPath.empty()) throw std::runtime_error("-o currently applies to executable output");
+    if (!outputPath.empty() && !mosaicTpuFormat)
+      throw std::runtime_error("-o currently applies to executable or mosaic-tpu output");
     // Serialize completely before opening an output so validation failures do
     // not truncate an existing artifact. Resolve output relative to the caller's
     // working directory, independently of the input or executable location.
@@ -227,7 +264,22 @@ int main(int argc, char **argv) {
     std::vector<Artifact> intermediates;
     if (emitFormat == "graphir") outputText = graph.print();
 #ifdef METREON_ENABLE_MLIR
-    else {
+    else if (mosaicTpuFormat) {
+#if defined(METREON_ENABLE_MOSAIC_TPU) && METREON_ENABLE_MOSAIC_TPU
+      mlir::MLIRContext context;
+      metreon::MosaicTPULoweringOptions tpuOpts;
+      tpuOpts.profile = *tpuProfile;
+      tpuOpts.useWaitDma2 = mosaicWaitDma2;
+      auto lowered = metreon::compileGraphIRToMosaicTPU(graph, context, tpuOpts);
+      if (mlir::failed(lowered)) return 1;
+      llvm::raw_string_ostream mos(outputText);
+      (*lowered)->print(mos);
+      mos << '\n';
+#else
+      (void)mosaicWaitDma2;
+      return 1;
+#endif
+    } else {
       mlir::MLIRContext context;
       if (contextOnly) {
         auto emitted = emitDevice(graph, context, emitFormat, architecture, gpuTarget == "amdgpu");
@@ -247,14 +299,15 @@ int main(int argc, char **argv) {
       }
     }
 #endif
-    const std::string outputLabel = emitFormat == "rocdl" ? "ROCDL MLIR" : emitFormat == "amdgpu" ? "AMDGPU assembly" : emitFormat == "hsaco" ? "HSACO" : emitFormat == "ptx" ? "PTX" : emitFormat == "nvvm" ? "NVVM MLIR" : emitFormat == "llvm" ? "LLVM MLIR" : emitFormat == "gpu" ? "GPU MLIR"
+    (void)mosaicWaitDma2;
+    const std::string outputLabel = emitFormat == "mosaic-tpu" ? "Mosaic TPU MLIR" : emitFormat == "rocdl" ? "ROCDL MLIR" : emitFormat == "amdgpu" ? "AMDGPU assembly" : emitFormat == "hsaco" ? "HSACO" : emitFormat == "ptx" ? "PTX" : emitFormat == "nvvm" ? "NVVM MLIR" : emitFormat == "llvm" ? "LLVM MLIR" : emitFormat == "gpu" ? "GPU MLIR"
                                      : emitFormat == "mlir" ? "MLIR" : "GraphIR";
     const std::filesystem::path outputDirectory =
         std::filesystem::path("tmp") / emitFormat;
     std::filesystem::path outputName =
         inputPath == "-" ? "stdin.graphir"
                          : std::filesystem::path(inputPath).filename();
-    outputName.replace_extension(emitFormat == "hsaco" ? ".hsaco" : emitFormat == "amdgpu" ? ".s" : emitFormat == "ptx" ? ".ptx" : emitFormat == "graphir" ? ".graphir" : ".mlir");
+    outputName.replace_extension(emitFormat == "mosaic-tpu" ? ".mosaic.mlir" : emitFormat == "hsaco" ? ".hsaco" : emitFormat == "amdgpu" ? ".s" : emitFormat == "ptx" ? ".ptx" : emitFormat == "graphir" ? ".graphir" : ".mlir");
     for (const auto &artifact : intermediates) {
       const auto directory = std::filesystem::path("tmp") / artifact.format;
       auto name = outputName;
@@ -265,20 +318,24 @@ int main(int argc, char **argv) {
       file.close();
       if (!file) throw std::runtime_error("cannot write intermediate artifact " + (directory / name).generic_string());
     }
-    std::filesystem::create_directories(outputDirectory);
-    const auto outputPath = outputDirectory / outputName;
-    std::ofstream output(outputPath, std::ios::binary | std::ios::trunc);
+    const std::filesystem::path finalOutputPath =
+        !outputPath.empty() ? std::filesystem::path(outputPath)
+                            : (outputDirectory / outputName);
+    if (finalOutputPath.has_parent_path()) {
+      std::filesystem::create_directories(finalOutputPath.parent_path());
+    }
+    std::ofstream output(finalOutputPath, std::ios::binary | std::ios::trunc);
     if (!output) {
       throw std::runtime_error("cannot open " + outputLabel + " output `" +
-                               outputPath.generic_string() + "`");
+                               finalOutputPath.generic_string() + "`");
     }
     output << outputText;
     output.close();
     if (!output) {
       throw std::runtime_error("cannot write " + outputLabel + " output `" +
-                               outputPath.generic_string() + "`");
+                               finalOutputPath.generic_string() + "`");
     }
-    std::cout << outputLabel << " written to " << outputPath.generic_string() << '\n';
+    std::cout << outputLabel << " written to " << finalOutputPath.generic_string() << '\n';
     return 0;
   } catch (const metreon::DiagnosticError &error) {
     std::cerr << metreon::formatDiagnostic(sourceName, error.diagnostic())
